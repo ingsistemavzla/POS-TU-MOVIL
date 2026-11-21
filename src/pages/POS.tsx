@@ -59,6 +59,19 @@ import { PosProductListSkeleton } from "@/components/inventory/InventoryLoadingS
 import { useBcv } from "@/contexts/BcvContext";
 import { getCartPhoneImeiValidation, isValidImeiValue } from "@/utils/phoneImeiValidation";
 import { invalidateInventoryDerivedCaches } from "@/utils/invalidateInventoryDerivedCaches";
+import {
+  type FinancingInitialMode,
+  activateExclusiveFinancingProvider,
+  buildProcessSaleFinancingFields,
+  calculateAmountFromPercentage,
+  derivePercentageFromAmount,
+  isFinancingInitialReady,
+  isStep4FinancingContinueAllowed,
+  normalizePercentage,
+  parseUsdInitialInput,
+  snapToNearestFive,
+  switchFinancingInitialMode,
+} from "@/utils/financingInitialInput";
 // import { CashRegisterWidget } from "@/components/cash-register/CashRegisterWidget";
 
 interface CartItem {
@@ -187,6 +200,8 @@ export default function POS() {
   const [kreceInitialPaymentMethod, setKreceInitialPaymentMethod] = useState<string>("cash_usd");
   // ✅ Estado local para input de porcentaje Krece (permite valores vacíos temporalmente)
   const [krecePercentageInput, setKrecePercentageInput] = useState<string>("");
+  const [kreceUsdInput, setKreceUsdInput] = useState<string>("");
+  const [kreceInitialMode, setKreceInitialMode] = useState<FinancingInitialMode>("percentage");
   const kreceInputRef = useRef<HTMLInputElement>(null);
   
   // Cashea financing state
@@ -195,6 +210,8 @@ export default function POS() {
   const [casheaInitialPaymentMethod, setCasheaInitialPaymentMethod] = useState<string>("cash_usd");
   // ✅ Estado local para input de porcentaje Cashea (permite valores vacíos temporalmente)
   const [casheaPercentageInput, setCasheaPercentageInput] = useState<string>("");
+  const [casheaUsdInput, setCasheaUsdInput] = useState<string>("");
+  const [casheaInitialMode, setCasheaInitialMode] = useState<FinancingInitialMode>("percentage");
   const casheaInputRef = useRef<HTMLInputElement>(null);
   
   // ✅ Forzar color del placeholder con CSS global
@@ -208,37 +225,21 @@ export default function POS() {
     }
     styleElement.textContent = `
       #krece-percentage-input::placeholder,
-      #cashea-percentage-input::placeholder {
+      #cashea-percentage-input::placeholder,
+      #krece-usd-input::placeholder,
+      #cashea-usd-input::placeholder {
         color: #374151 !important;
         opacity: 1 !important;
       }
       .dark #krece-percentage-input::placeholder,
-      .dark #cashea-percentage-input::placeholder {
+      .dark #cashea-percentage-input::placeholder,
+      .dark #krece-usd-input::placeholder,
+      .dark #cashea-usd-input::placeholder {
         color: #d1d5db !important;
         opacity: 1 !important;
       }
     `;
   }, []);
-
-  // ✅ Funciones Helper: "Ley del 5" para redondeo de porcentajes
-  const snapToNearestFive = (percentage: number): number => {
-    return Math.round(percentage / 5) * 5;
-  };
-
-  const normalizePercentage = (percentage: number): number => {
-    // 1. Clamp a rango válido (0-100%)
-    const clamped = Math.min(Math.max(0, percentage), 100);
-    // 2. Snap al múltiplo de 5 más cercano
-    const snapped = Math.round(clamped / 5) * 5;
-    // 3. Redondear a 2 decimales máximo
-    return Number(snapped.toFixed(2));
-  };
-
-  const calculateAmountFromPercentage = (percentage: number, subtotal: number): number => {
-    const normalizedPercentage = normalizePercentage(percentage);
-    const amount = (subtotal * normalizedPercentage) / 100;
-    return Number(amount.toFixed(2));
-  };
   
   // Mixed payments state
   const [isMixedPayment, setIsMixedPayment] = useState(false);
@@ -1099,6 +1100,40 @@ export default function POS() {
     [cart]
   );
 
+  const financingInitialReady = useMemo(
+    () =>
+      isStep4FinancingContinueAllowed({
+        isKreceEnabled,
+        isCasheaEnabled,
+        krece: {
+          mode: kreceInitialMode,
+          percentageInput: krecePercentageInput,
+          usdInput: kreceUsdInput,
+          initialAmount: kreceInitialAmount,
+        },
+        cashea: {
+          mode: casheaInitialMode,
+          percentageInput: casheaPercentageInput,
+          usdInput: casheaUsdInput,
+          initialAmount: casheaInitialAmount,
+        },
+        subtotal: subtotalUSD,
+      }),
+    [
+      isKreceEnabled,
+      isCasheaEnabled,
+      kreceInitialMode,
+      casheaInitialMode,
+      krecePercentageInput,
+      casheaPercentageInput,
+      kreceUsdInput,
+      casheaUsdInput,
+      kreceInitialAmount,
+      casheaInitialAmount,
+      subtotalUSD,
+    ]
+  );
+
   const filteredProducts = useMemo(() => {
     return products.filter((product) => {
       const matchesCategory =
@@ -1645,6 +1680,37 @@ export default function POS() {
       const cartSubtotal = cart.reduce((sum, item) => sum + (item.price * item.quantity), 0);
       const totalUSD = cartSubtotal;
 
+      // Validar inicial Krece/Cashea (modo % o USD) sin convertir entradas inválidas
+      if (isKreceEnabled || isCasheaEnabled) {
+        const ready = isKreceEnabled
+          ? isFinancingInitialReady({
+              financingEnabled: true,
+              mode: kreceInitialMode,
+              percentageInput: krecePercentageInput,
+              usdInput: kreceUsdInput,
+              initialAmount: kreceInitialAmount,
+              subtotal: cartSubtotal,
+            })
+          : isFinancingInitialReady({
+              financingEnabled: true,
+              mode: casheaInitialMode,
+              percentageInput: casheaPercentageInput,
+              usdInput: casheaUsdInput,
+              initialAmount: casheaInitialAmount,
+              subtotal: cartSubtotal,
+            });
+        if (!ready) {
+          toast({
+            title: "Inicial de financiamiento inválida",
+            description:
+              "Revise el porcentaje o el monto USD de la inicial antes de confirmar la venta.",
+            variant: "destructive",
+          });
+          setIsProcessingSale(false);
+          return;
+        }
+      }
+
       // Validar pagos mixtos
       if (isMixedPayment) {
         const mixedTotal = mixedPayments.reduce((sum, payment) => sum + payment.amount, 0);
@@ -1764,63 +1830,26 @@ export default function POS() {
         return;
       }
 
-      // PREPARAR PAGOS MIXTOS
-      const mixedPaymentsData = isMixedPayment ? mixedPayments.map(payment => {
-        const cleanMethod = String(payment.method || 'unknown').trim();
-        const cleanAmount = Math.max(0, Number(payment.amount) || 0);
-        
-        return {
-          method: cleanMethod,
-          amount: cleanAmount
-        };
-      }) : [];
-
       // ====================================================================================
       // CÁLCULOS FINALES PARA PERSISTENCIA (SNAPSHOT) - FASE 4: SEPARACIÓN DE DATOS
       // ====================================================================================
       const totalAmount = cartSubtotal; // Sin IVA
       const totalBs = Number((totalAmount * finalBcvRate).toFixed(2)); // ✅ Usar tasa final editada
-      
-      // ====================================================================================
-      // CONFIGURACIÓN KRECE (Solo si isKreceEnabled está activo)
-      // ====================================================================================
-      const kreceInitialUsd = isKreceEnabled ? kreceInitialAmount : 0;
-      const kreceFinancedUsd = isKreceEnabled ? (cartSubtotal - kreceInitialAmount) : 0;
-      const kreceInitialPercentage = isKreceEnabled && cartSubtotal > 0 
-        ? Number(((kreceInitialAmount / cartSubtotal) * 100).toFixed(2)) || 0 
-        : 0;
-      const kreceInitialBs = isKreceEnabled 
-        ? Number((kreceInitialAmount * finalBcvRate).toFixed(2)) 
-        : null;
-      const kreceFinancedBs = isKreceEnabled 
-        ? Number(((cartSubtotal - kreceInitialAmount) * finalBcvRate).toFixed(2)) 
-        : null;
 
-      // ====================================================================================
-      // CONFIGURACIÓN CASHEA (Solo si isCasheaEnabled está activo)
-      // ====================================================================================
-      const casheaInitialUsd = isCasheaEnabled ? casheaInitialAmount : 0;
-      const casheaFinancedUsd = isCasheaEnabled ? (cartSubtotal - casheaInitialAmount) : 0;
-      const casheaInitialPercentage = isCasheaEnabled && cartSubtotal > 0 
-        ? Number(((casheaInitialAmount / cartSubtotal) * 100).toFixed(2)) || 0 
-        : 0;
-      const casheaInitialBs = isCasheaEnabled 
-        ? Number((casheaInitialAmount * finalBcvRate).toFixed(2)) 
-        : null;
-      const casheaFinancedBs = isCasheaEnabled 
-        ? Number(((cartSubtotal - casheaInitialAmount) * finalBcvRate).toFixed(2)) 
-        : null;
-
-      // ====================================================================================
-      // DETERMINAR MÉTODO DE PAGO (Separado por proveedor)
-      // ====================================================================================
-      const finalPaymentMethod = (isKreceEnabled || isCasheaEnabled)
-        ? String(
-            isKreceEnabled 
-              ? (kreceInitialPaymentMethod || 'cash_usd')
-              : (casheaInitialPaymentMethod || 'cash_usd')
-          ).trim()
-        : String(selectedPaymentMethod || 'cash_usd').trim();
+      // Financiamiento + mixtos: misma función pura cubierta por tests (no duplicar fórmulas)
+      const financingFields = buildProcessSaleFinancingFields({
+        cartSubtotal,
+        bcvRate: finalBcvRate,
+        isKreceEnabled,
+        isCasheaEnabled,
+        kreceInitialAmount,
+        casheaInitialAmount,
+        kreceInitialPaymentMethod,
+        casheaInitialPaymentMethod,
+        selectedPaymentMethod,
+        isMixedPayment,
+        mixedPayments,
+      });
 
       // PARÁMETROS PARA RPC (Separación completa de Krece y Cashea)
       const saleParams = {
@@ -1828,42 +1857,13 @@ export default function POS() {
         p_store_id: storeId,
         p_cashier_id: userProfile.id,
         p_customer_id: selectedCustomer?.id || null,
-        p_payment_method: finalPaymentMethod,
         p_customer_name: String(selectedCustomer?.name || 'Cliente General').trim(),
         p_bcv_rate: Number(finalBcvRate) || 41.73, // ✅ Usar tasa final editada
         p_customer_id_number: selectedCustomer?.id_number ? String(selectedCustomer.id_number).trim() : null,
         p_items: saleItems,
-        p_notes: (isKreceEnabled || isCasheaEnabled) 
-          ? (isKreceEnabled ? 'financing_type:krece' : 'financing_type:cashea') 
-          : null,
         p_tax_rate: 0, // IVA eliminado - siempre 0
-        p_is_mixed_payment: Boolean(isMixedPayment),
-        p_mixed_payments: mixedPaymentsData,
-        
-        // ====================================================================================
-        // PARÁMETROS KRECE (Solo activos si isKreceEnabled = true)
-        // ====================================================================================
-        p_krece_enabled: Boolean(isKreceEnabled),
-        p_krece_initial_amount_usd: Number(kreceInitialUsd) || 0,
-        p_krece_financed_amount_usd: Number(kreceFinancedUsd) || 0,
-        p_krece_initial_percentage: kreceInitialPercentage,
-        p_krece_initial_amount_bs: kreceInitialBs,
-        p_krece_financed_amount_bs: kreceFinancedBs,
-        
-        // ====================================================================================
-        // PARÁMETROS CASHEA (Solo activos si isCasheaEnabled = true)
-        // ====================================================================================
-        p_cashea_enabled: Boolean(isCasheaEnabled),
-        p_cashea_initial_amount_usd: Number(casheaInitialUsd) || 0,
-        p_cashea_financed_amount_usd: Number(casheaFinancedUsd) || 0,
-        p_cashea_initial_percentage: casheaInitialPercentage,
-        p_cashea_initial_amount_bs: casheaInitialBs,
-        p_cashea_financed_amount_bs: casheaFinancedBs,
-        
-        // ====================================================================================
-        // PARÁMETROS COMUNES
-        // ====================================================================================
-        p_total_bs: totalBs
+        ...financingFields,
+        p_total_bs: totalBs,
       };
 
       // ====================================================================================
@@ -1960,8 +1960,14 @@ export default function POS() {
       setSelectedPaymentMethod("");
       setIsKreceEnabled(false);
       setKreceInitialAmount(0);
+      setKrecePercentageInput("");
+      setKreceUsdInput("");
+      setKreceInitialMode("percentage");
       setIsCasheaEnabled(false);
       setCasheaInitialAmount(0);
+      setCasheaPercentageInput("");
+      setCasheaUsdInput("");
+      setCasheaInitialMode("percentage");
       setIsMixedPayment(false);
       setMixedPayments([]);
       
@@ -2943,19 +2949,27 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
                   size="sm"
                   onClick={() => {
                     if (!isKreceEnabled) {
-                      // Si se activa KRECE, desactivar Cashea
-                      setIsCasheaEnabled(false);
-                      setCasheaInitialAmount(0);
-                      setIsKreceEnabled(true);
-                      // ✅ Usar "Ley del 5": 30% se redondea a 30% (ya es múltiplo de 5)
-                      const defaultPercentage = 30;
-                      const amount = calculateAmountFromPercentage(defaultPercentage, subtotalUSD);
-                      setKreceInitialAmount(amount);
-                      setKrecePercentageInput(""); // Input vacío por defecto
+                      const next = activateExclusiveFinancingProvider({
+                        target: "krece",
+                        subtotal: subtotalUSD,
+                        defaultPercentage: 30,
+                      });
+                      setIsKreceEnabled(next.krece.enabled);
+                      setKreceInitialMode(next.krece.mode);
+                      setKreceInitialAmount(next.krece.initialAmount);
+                      setKrecePercentageInput(next.krece.percentageInput);
+                      setKreceUsdInput(next.krece.usdInput);
+                      setIsCasheaEnabled(next.cashea.enabled);
+                      setCasheaInitialMode(next.cashea.mode);
+                      setCasheaInitialAmount(next.cashea.initialAmount);
+                      setCasheaPercentageInput(next.cashea.percentageInput);
+                      setCasheaUsdInput(next.cashea.usdInput);
                     } else {
                       setIsKreceEnabled(false);
                       setKreceInitialAmount(0);
-                      setKrecePercentageInput(""); // Limpiar input
+                      setKrecePercentageInput("");
+                      setKreceUsdInput("");
+                      setKreceInitialMode("percentage");
                     }
                   }}
                   className={`text-xs ${isKreceEnabled ? "bg-blue-600 hover:bg-blue-700 text-white" : "glass-input text-white hover:bg-blue-500/20"}`}
@@ -2967,7 +2981,62 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
             
             {isKreceEnabled && (
               <div className="space-y-3">
-                {/* ✅ Input Manual de Porcentaje (Reemplaza botones predefinidos) */}
+                <div className="flex gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={kreceInitialMode === "percentage" ? "default" : "outline"}
+                    className="text-xs flex-1"
+                    onClick={() => {
+                      const next = switchFinancingInitialMode({
+                        nextMode: "percentage",
+                        current: {
+                          enabled: true,
+                          mode: kreceInitialMode,
+                          initialAmount: kreceInitialAmount,
+                          percentageInput: krecePercentageInput,
+                          usdInput: kreceUsdInput,
+                        },
+                        subtotal: subtotalUSD,
+                        fallbackPercentage: 30,
+                      });
+                      setKreceInitialMode(next.mode);
+                      setKreceInitialAmount(next.initialAmount);
+                      setKrecePercentageInput(next.percentageInput);
+                      setKreceUsdInput(next.usdInput);
+                    }}
+                  >
+                    Porcentaje
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={kreceInitialMode === "usd" ? "default" : "outline"}
+                    className="text-xs flex-1"
+                    onClick={() => {
+                      const next = switchFinancingInitialMode({
+                        nextMode: "usd",
+                        current: {
+                          enabled: true,
+                          mode: kreceInitialMode,
+                          initialAmount: kreceInitialAmount,
+                          percentageInput: krecePercentageInput,
+                          usdInput: kreceUsdInput,
+                        },
+                        subtotal: subtotalUSD,
+                        fallbackPercentage: 30,
+                      });
+                      setKreceInitialMode(next.mode);
+                      setKreceInitialAmount(next.initialAmount);
+                      setKrecePercentageInput(next.percentageInput);
+                      setKreceUsdInput(next.usdInput);
+                    }}
+                  >
+                    Monto USD
+                  </Button>
+                </div>
+
+                {kreceInitialMode === "percentage" ? (
                 <div className="space-y-2">
                   <label className="text-xs font-medium text-white/90">
                     Porcentaje de inicial (%):
@@ -2977,13 +3046,10 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
                     ref={kreceInputRef}
                     type="number"
                     value={krecePercentageInput}
-                    className="glass-input text-white"
                     onChange={(e) => {
                       const inputValue = e.target.value;
-                      // ✅ Permitir input vacío completamente
                       setKrecePercentageInput(inputValue);
                       
-                      // Solo actualizar el monto si hay un valor válido
                       if (inputValue !== "" && !isNaN(parseFloat(inputValue))) {
                         const percentage = parseFloat(inputValue);
                         if (percentage >= 0 && percentage <= 100) {
@@ -2992,15 +3058,12 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
                           setKreceInitialAmount(amount);
                         }
                       } else if (inputValue === "") {
-                        // Si está vacío, resetear el monto a 0
                         setKreceInitialAmount(0);
                       }
                     }}
                     onBlur={(e) => {
-                      // ✅ Aplicar "Ley del 5" al perder foco
                       const inputValue = e.target.value;
                       if (inputValue === "" || isNaN(parseFloat(inputValue))) {
-                        // Si está vacío, dejar en 0 y input vacío
                         setKreceInitialAmount(0);
                         setKrecePercentageInput("");
                       } else {
@@ -3025,10 +3088,63 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
                     </div>
                   ) : (
                     <div className="text-xs text-muted-foreground">
-                      Ingrese el porcentaje de inicial del financiamiento
+                      Ingrese el porcentaje de inicial del financiamiento (Ley del 5)
                     </div>
                   )}
                 </div>
+                ) : (
+                <div className="space-y-2">
+                  <label className="text-xs font-medium text-white/90">
+                    Monto inicial (USD):
+                  </label>
+                  <Input
+                    id="krece-usd-input"
+                    type="number"
+                    value={kreceUsdInput}
+                    onChange={(e) => {
+                      const inputValue = e.target.value;
+                      setKreceUsdInput(inputValue);
+                      const parsed = parseUsdInitialInput(inputValue, subtotalUSD);
+                      if (parsed.ok) {
+                        setKreceInitialAmount(parsed.amount);
+                      }
+                      // Inválido: no sobrescribir el monto con un cobro distinto
+                    }}
+                    onBlur={(e) => {
+                      const parsed = parseUsdInitialInput(e.target.value, subtotalUSD);
+                      if (parsed.ok) {
+                        setKreceInitialAmount(parsed.amount);
+                        setKreceUsdInput(parsed.amount.toFixed(2));
+                      } else if (parsed.reason === "empty") {
+                        setKreceInitialAmount(0);
+                        setKreceUsdInput("");
+                      }
+                    }}
+                    className="h-10 text-sm glass-input text-white border-white/20"
+                    placeholder="Ejemplo: 20.00"
+                    min="0"
+                    max={subtotalUSD || undefined}
+                    step="0.01"
+                    disabled={subtotalUSD === 0}
+                  />
+                  {subtotalUSD === 0 ? (
+                    <div className="text-xs text-muted-foreground text-center py-2">
+                      Agrega productos al carrito para calcular financiamiento
+                    </div>
+                  ) : (
+                    <div className="text-xs text-muted-foreground">
+                      Monto exacto en USD (sin redondeo a múltiplos de 5). Equivale a{" "}
+                      {derivePercentageFromAmount(kreceInitialAmount, subtotalUSD).toFixed(2)}%
+                    </div>
+                  )}
+                  {kreceUsdInput.trim() !== "" &&
+                    !parseUsdInitialInput(kreceUsdInput, subtotalUSD).ok && (
+                      <div className="text-xs text-destructive">
+                        Monto inválido: use un número ≥ 0 y ≤ ${subtotalUSD.toFixed(2)}
+                      </div>
+                    )}
+                </div>
+                )}
 
                 {/* Dashboard Financiero Dual (USD + BS) */}
                 {subtotalUSD > 0 && (
@@ -3120,19 +3236,27 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
                 size="sm"
                 onClick={() => {
                   if (!isCasheaEnabled) {
-                    // Si se activa Cashea, desactivar KRECE
-                    setIsKreceEnabled(false);
-                    setKreceInitialAmount(0);
-                    setIsCasheaEnabled(true);
-                    // ✅ Usar "Ley del 5": 50% se redondea a 50% (ya es múltiplo de 5)
-                    const defaultPercentage = 50;
-                    const amount = calculateAmountFromPercentage(defaultPercentage, subtotalUSD);
-                    setCasheaInitialAmount(amount);
-                    setCasheaPercentageInput(""); // Input vacío por defecto
+                    const next = activateExclusiveFinancingProvider({
+                      target: "cashea",
+                      subtotal: subtotalUSD,
+                      defaultPercentage: 50,
+                    });
+                    setIsKreceEnabled(next.krece.enabled);
+                    setKreceInitialMode(next.krece.mode);
+                    setKreceInitialAmount(next.krece.initialAmount);
+                    setKrecePercentageInput(next.krece.percentageInput);
+                    setKreceUsdInput(next.krece.usdInput);
+                    setIsCasheaEnabled(next.cashea.enabled);
+                    setCasheaInitialMode(next.cashea.mode);
+                    setCasheaInitialAmount(next.cashea.initialAmount);
+                    setCasheaPercentageInput(next.cashea.percentageInput);
+                    setCasheaUsdInput(next.cashea.usdInput);
                   } else {
                     setIsCasheaEnabled(false);
                     setCasheaInitialAmount(0);
-                    setCasheaPercentageInput(""); // Limpiar input
+                    setCasheaPercentageInput("");
+                    setCasheaUsdInput("");
+                    setCasheaInitialMode("percentage");
                   }
                 }}
                 className={`text-xs ${isCasheaEnabled ? "bg-purple-600 hover:bg-purple-700 text-white" : "glass-input text-white hover:bg-purple-500/20"}`}
@@ -3144,7 +3268,62 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
             
             {isCasheaEnabled && (
               <div className="space-y-2">
-                {/* ✅ Input Manual de Porcentaje (Reemplaza botones predefinidos) */}
+                <div className="flex gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={casheaInitialMode === "percentage" ? "default" : "outline"}
+                    className="text-xs flex-1"
+                    onClick={() => {
+                      const next = switchFinancingInitialMode({
+                        nextMode: "percentage",
+                        current: {
+                          enabled: true,
+                          mode: casheaInitialMode,
+                          initialAmount: casheaInitialAmount,
+                          percentageInput: casheaPercentageInput,
+                          usdInput: casheaUsdInput,
+                        },
+                        subtotal: subtotalUSD,
+                        fallbackPercentage: 50,
+                      });
+                      setCasheaInitialMode(next.mode);
+                      setCasheaInitialAmount(next.initialAmount);
+                      setCasheaPercentageInput(next.percentageInput);
+                      setCasheaUsdInput(next.usdInput);
+                    }}
+                  >
+                    Porcentaje
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={casheaInitialMode === "usd" ? "default" : "outline"}
+                    className="text-xs flex-1"
+                    onClick={() => {
+                      const next = switchFinancingInitialMode({
+                        nextMode: "usd",
+                        current: {
+                          enabled: true,
+                          mode: casheaInitialMode,
+                          initialAmount: casheaInitialAmount,
+                          percentageInput: casheaPercentageInput,
+                          usdInput: casheaUsdInput,
+                        },
+                        subtotal: subtotalUSD,
+                        fallbackPercentage: 50,
+                      });
+                      setCasheaInitialMode(next.mode);
+                      setCasheaInitialAmount(next.initialAmount);
+                      setCasheaPercentageInput(next.percentageInput);
+                      setCasheaUsdInput(next.usdInput);
+                    }}
+                  >
+                    Monto USD
+                  </Button>
+                </div>
+
+                {casheaInitialMode === "percentage" ? (
                 <div className="space-y-2">
                   <label className="text-xs font-medium text-white/90">
                     Porcentaje de inicial (%):
@@ -3154,13 +3333,10 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
                     ref={casheaInputRef}
                     type="number"
                     value={casheaPercentageInput}
-                    className="glass-input text-white"
                     onChange={(e) => {
                       const inputValue = e.target.value;
-                      // ✅ Permitir input vacío completamente
                       setCasheaPercentageInput(inputValue);
                       
-                      // Solo actualizar el monto si hay un valor válido
                       if (inputValue !== "" && !isNaN(parseFloat(inputValue))) {
                         const percentage = parseFloat(inputValue);
                         if (percentage >= 0 && percentage <= 100) {
@@ -3169,15 +3345,12 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
                           setCasheaInitialAmount(amount);
                         }
                       } else if (inputValue === "") {
-                        // Si está vacío, resetear el monto a 0
                         setCasheaInitialAmount(0);
                       }
                     }}
                     onBlur={(e) => {
-                      // ✅ Aplicar "Ley del 5" al perder foco
                       const inputValue = e.target.value;
                       if (inputValue === "" || isNaN(parseFloat(inputValue))) {
-                        // Si está vacío, dejar en 0 y input vacío
                         setCasheaInitialAmount(0);
                         setCasheaPercentageInput("");
                       } else {
@@ -3202,10 +3375,62 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
                     </div>
                   ) : (
                     <div className="text-xs text-muted-foreground">
-                      Ingrese el porcentaje de inicial del financiamiento
+                      Ingrese el porcentaje de inicial del financiamiento (Ley del 5)
                     </div>
                   )}
                 </div>
+                ) : (
+                <div className="space-y-2">
+                  <label className="text-xs font-medium text-white/90">
+                    Monto inicial (USD):
+                  </label>
+                  <Input
+                    id="cashea-usd-input"
+                    type="number"
+                    value={casheaUsdInput}
+                    onChange={(e) => {
+                      const inputValue = e.target.value;
+                      setCasheaUsdInput(inputValue);
+                      const parsed = parseUsdInitialInput(inputValue, subtotalUSD);
+                      if (parsed.ok) {
+                        setCasheaInitialAmount(parsed.amount);
+                      }
+                    }}
+                    onBlur={(e) => {
+                      const parsed = parseUsdInitialInput(e.target.value, subtotalUSD);
+                      if (parsed.ok) {
+                        setCasheaInitialAmount(parsed.amount);
+                        setCasheaUsdInput(parsed.amount.toFixed(2));
+                      } else if (parsed.reason === "empty") {
+                        setCasheaInitialAmount(0);
+                        setCasheaUsdInput("");
+                      }
+                    }}
+                    className="h-10 text-sm glass-input text-white border-white/20"
+                    placeholder="Ejemplo: 20.00"
+                    min="0"
+                    max={subtotalUSD || undefined}
+                    step="0.01"
+                    disabled={subtotalUSD === 0}
+                  />
+                  {subtotalUSD === 0 ? (
+                    <div className="text-xs text-muted-foreground text-center py-2">
+                      Agrega productos al carrito para calcular financiamiento
+                    </div>
+                  ) : (
+                    <div className="text-xs text-muted-foreground">
+                      Monto exacto en USD (sin redondeo a múltiplos de 5). Equivale a{" "}
+                      {derivePercentageFromAmount(casheaInitialAmount, subtotalUSD).toFixed(2)}%
+                    </div>
+                  )}
+                  {casheaUsdInput.trim() !== "" &&
+                    !parseUsdInitialInput(casheaUsdInput, subtotalUSD).ok && (
+                      <div className="text-xs text-destructive">
+                        Monto inválido: use un número ≥ 0 y ≤ ${subtotalUSD.toFixed(2)}
+                      </div>
+                    )}
+                </div>
+                )}
                 
                 {/* Dashboard Financiero Dual (USD + BS) - Cashea */}
                 {subtotalUSD > 0 && (
@@ -3609,6 +3834,7 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
                 isSaleConfirmedAndCompleted ||
                 isProcessingSale ||
                 cart.length === 0 || 
+                !financingInitialReady ||
                 (
                   !isMixedPayment && 
                   (() => {
@@ -3640,7 +3866,13 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
                 )
               } 
               className="w-full bg-primary-dark glow-primary disabled:opacity-50"
-              title={!cartPhoneImeiValidation.ok ? cartPhoneImeiValidation.message : undefined}
+              title={
+                !cartPhoneImeiValidation.ok
+                  ? cartPhoneImeiValidation.message
+                  : !financingInitialReady
+                    ? "Inicial de financiamiento inválida"
+                    : undefined
+              }
               size="lg"
             >
               Continuar a Resumen
@@ -4184,8 +4416,14 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
           setSelectedPaymentMethod("");
           setIsKreceEnabled(false);
           setKreceInitialAmount(0);
+          setKrecePercentageInput("");
+          setKreceUsdInput("");
+          setKreceInitialMode("percentage");
           setIsCasheaEnabled(false);
           setCasheaInitialAmount(0);
+          setCasheaPercentageInput("");
+          setCasheaUsdInput("");
+          setCasheaInitialMode("percentage");
           setIsMixedPayment(false);
           setMixedPayments([]);
           setCompletedSaleData(null);
@@ -4201,8 +4439,14 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
           setSelectedPaymentMethod("");
           setIsKreceEnabled(false);
           setKreceInitialAmount(0);
+          setKrecePercentageInput("");
+          setKreceUsdInput("");
+          setKreceInitialMode("percentage");
           setIsCasheaEnabled(false);
           setCasheaInitialAmount(0);
+          setCasheaPercentageInput("");
+          setCasheaUsdInput("");
+          setCasheaInitialMode("percentage");
           setIsMixedPayment(false);
           setMixedPayments([]);
           setCompletedSaleData(null);
