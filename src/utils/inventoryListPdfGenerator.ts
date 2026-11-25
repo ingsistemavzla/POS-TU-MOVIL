@@ -29,6 +29,10 @@ function addLogo(doc: jsPDF, y: number, maxWidth: number = 22): number {
 export async function downloadInventoryListPDF(params: {
   items: InventoryListItem[];
   category: string;
+  /** Encabezado: sucursal del ámbito (independiente de StoreFilterBar). */
+  storeLabel?: string;
+  /** Encabezado: criterio de disponibilidad. */
+  availabilityLabel?: string;
 }): Promise<void> {
   const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
   const pageWidth = doc.internal.pageSize.getWidth();
@@ -49,7 +53,18 @@ export async function downloadInventoryListPDF(params: {
 
   const categoryLabel = params.category === "all" ? "Todas las categorías" : getCategoryLabel(params.category);
   doc.text(categoryLabel, pageWidth / 2, currentY, { align: "center" });
-  currentY += 6;
+  currentY += 5;
+
+  if (params.storeLabel) {
+    doc.text(`Sucursal: ${params.storeLabel}`, pageWidth / 2, currentY, { align: "center" });
+    currentY += 4.5;
+  }
+  if (params.availabilityLabel) {
+    doc.text(`Disponibilidad: ${params.availabilityLabel}`, pageWidth / 2, currentY, {
+      align: "center",
+    });
+    currentY += 4.5;
+  }
 
   const now = new Date();
   const dateStr = new Intl.DateTimeFormat("es-VE", {

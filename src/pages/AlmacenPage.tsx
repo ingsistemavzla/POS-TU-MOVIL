@@ -46,6 +46,16 @@ import { InventoryDashboardHeader } from '@/components/inventory/InventoryDashbo
 import { StoreFilterBar } from '@/components/inventory/StoreFilterBar';
 import { downloadInventoryListPDF } from '@/utils/inventoryListPdfGenerator';
 import { sortInventoryListForPdf } from '@/utils/inventoryListPdfSort';
+import {
+  buildInventoryListPdfItems,
+  canReusePageProductsForPdf,
+  canReusePageStockForPdf,
+  inventoryListAvailabilityLabel,
+  inventoryListStoreScopeLabel,
+  stockByStoreMapFromInventoryRows,
+  type InventoryListAvailability,
+  type InventoryListStoreScope,
+} from '@/utils/inventoryListPdfFilters';
 import { AlmacenTableSkeleton } from '@/components/inventory/InventoryLoadingSkeletons';
 import { useClientPagination } from '@/hooks/useClientPagination';
 import { ListPaginationBar } from '@/components/ui/ListPaginationBar';
@@ -127,7 +137,11 @@ export const AlmacenPage: React.FC = () => {
 
   const [showInventoryListDialog, setShowInventoryListDialog] = useState(false);
   const [inventoryListCategory, setInventoryListCategory] = useState<string>('all');
+  const [inventoryListStoreScope, setInventoryListStoreScope] = useState<InventoryListStoreScope>('all');
+  const [inventoryListAvailability, setInventoryListAvailability] =
+    useState<InventoryListAvailability>('all');
   const [generatingInventoryList, setGeneratingInventoryList] = useState(false);
+  const inventoryListAbortRef = useRef<AbortController | null>(null);
 
   // 🛡️ Privacidad: solo admin y master_admin pueden ver costo/utilidad
   const canSeeCosts = userProfile?.role === 'admin' || userProfile?.role === 'master_admin';
@@ -1083,62 +1097,260 @@ export const AlmacenPage: React.FC = () => {
       )}
 
       {/* Dialog: Lista de Inventario */}
-      <Dialog open={showInventoryListDialog} onOpenChange={setShowInventoryListDialog}>
+      <Dialog
+        open={showInventoryListDialog}
+        onOpenChange={(open) => {
+          if (generatingInventoryList) return;
+          setShowInventoryListDialog(open);
+        }}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Lista de Inventario</DialogTitle>
             <DialogDescription>
               PDF básico para conteo: Nombre, Stock Total y Precio del sistema.
+              Los filtros de este diálogo no cambian los de Almacén.
             </DialogDescription>
           </DialogHeader>
 
-          <div className="space-y-2">
-            <Label>Categoría</Label>
-            <Select value={inventoryListCategory} onValueChange={setInventoryListCategory}>
-              <SelectTrigger>
-                <SelectValue placeholder="Selecciona categoría" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">Todas las categorías</SelectItem>
-                {PRODUCT_CATEGORIES.map((cat) => (
-                  <SelectItem key={cat.value} value={cat.value}>
-                    {cat.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+          <div className="space-y-4">
+            <div className="space-y-2">
+              <Label>Categoría</Label>
+              <Select
+                value={inventoryListCategory}
+                onValueChange={setInventoryListCategory}
+                disabled={generatingInventoryList}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="Selecciona categoría" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">Todas las categorías</SelectItem>
+                  {PRODUCT_CATEGORIES.map((cat) => (
+                    <SelectItem key={cat.value} value={cat.value}>
+                      {cat.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-2">
+              <Label>Sucursal</Label>
+              <Select
+                value={inventoryListStoreScope}
+                onValueChange={(value) =>
+                  setInventoryListStoreScope(value as InventoryListStoreScope)
+                }
+                disabled={generatingInventoryList}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="Selecciona sucursal" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">Todas las sucursales</SelectItem>
+                  {(availableStores.length > 0 ? availableStores : stores).map((store) => (
+                    <SelectItem key={store.id} value={store.id}>
+                      {store.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-2">
+              <Label>Disponibilidad</Label>
+              <Select
+                value={inventoryListAvailability}
+                onValueChange={(value) =>
+                  setInventoryListAvailability(value as InventoryListAvailability)
+                }
+                disabled={generatingInventoryList}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="Disponibilidad" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">Todos los productos</SelectItem>
+                  <SelectItem value="in_stock">Solo productos con stock</SelectItem>
+                  <SelectItem value="out_of_stock">Solo productos sin stock</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
           </div>
 
           <DialogFooter>
             <Button
               variant="outline"
-              onClick={() => setShowInventoryListDialog(false)}
+              onClick={() => {
+                if (generatingInventoryList) return;
+                setShowInventoryListDialog(false);
+              }}
               disabled={generatingInventoryList}
             >
               Cancelar
             </Button>
             <Button
               className="bg-primary-dark text-white hover:bg-primary-dark/90"
-              disabled={generatingInventoryList || products.length === 0}
+              disabled={generatingInventoryList || !userProfile?.company_id}
               onClick={async () => {
+                if (generatingInventoryList) return;
+                inventoryListAbortRef.current?.abort();
+                const controller = new AbortController();
+                inventoryListAbortRef.current = controller;
                 setGeneratingInventoryList(true);
+
                 try {
-                  const filtered = products.filter(
-                    (p) => inventoryListCategory === 'all' || p.category === inventoryListCategory
-                  );
-                  // Orden PDF por categoría (ST / phones / accessories / all).
-                  // No altera listados ni búsquedas de la pantalla Almacén.
-                  const ordered = sortInventoryListForPdf(inventoryListCategory, filtered);
-                  const items = ordered.map((p) => ({
+                  const pdfStores =
+                    availableStores.length > 0
+                      ? availableStores.map((s) => ({ id: s.id, name: s.name }))
+                      : stores;
+                  const authorizedStoreIds = pdfStores.map((s) => s.id);
+                  if (authorizedStoreIds.length === 0) {
+                    toast({
+                      title: "Sin sucursales",
+                      description: "No hay sucursales autorizadas para generar la lista.",
+                      variant: "destructive",
+                    });
+                    return;
+                  }
+                  if (
+                    inventoryListStoreScope !== "all" &&
+                    !authorizedStoreIds.includes(inventoryListStoreScope)
+                  ) {
+                    toast({
+                      title: "Sucursal no autorizada",
+                      description: "Seleccione una sucursal disponible para su usuario.",
+                      variant: "destructive",
+                    });
+                    return;
+                  }
+
+                  const pageEffectiveStockStatus: StockPresence = activeStoreId
+                    ? stockStatus
+                    : "all";
+                  const reuseProducts = canReusePageProductsForPdf({
+                    pageCategoryFilter: categoryFilter,
+                    pdfCategory: inventoryListCategory,
+                    pageEffectiveStockStatus,
+                  });
+                  const reuseStock = canReusePageStockForPdf({
+                    pageStoreId: activeStoreId,
+                    pageEffectiveStockStatus,
+                    pdfStoreScope: inventoryListStoreScope,
+                  });
+
+                  let catalogProducts: Array<{
+                    id: string;
+                    name: string;
+                    category: string | null;
+                    sale_price_usd: number;
+                    stockByStore?: Record<string, number>;
+                  }>;
+
+                  if (reuseProducts) {
+                    catalogProducts = products
+                      .filter(
+                        (p) =>
+                          inventoryListCategory === "all" ||
+                          p.category === inventoryListCategory
+                      )
+                      .map((p) => ({
+                        id: p.id,
+                        name: p.name,
+                        category: p.category ?? null,
+                        sale_price_usd: p.sale_price_usd,
+                        stockByStore: p.stockByStore,
+                      }));
+                  } else {
+                    const fetched = await fetchAllActiveProducts({
+                      category:
+                        inventoryListCategory === "all" ? null : inventoryListCategory,
+                      signal: controller.signal,
+                    });
+                    if (controller.signal.aborted) return;
+                    catalogProducts = fetched.map((p) => ({
+                      id: p.id,
                       name: p.name,
                       category: p.category ?? null,
-                      total_stock: p.total_stock || 0,
                       sale_price_usd: p.sale_price_usd,
                     }));
+                  }
+
+                  let stockByProductId: Map<string, Record<string, number>>;
+                  if (reuseProducts && reuseStock) {
+                    stockByProductId = new Map(
+                      catalogProducts.map((p) => [p.id, p.stockByStore ?? {}])
+                    );
+                  } else {
+                    const productIds = catalogProducts.map((p) => p.id);
+                    const invStoreId =
+                      inventoryListStoreScope === "all" ? "all" : inventoryListStoreScope;
+                    let inventoryRows: Array<{
+                      product_id: string;
+                      store_id: string;
+                      qty: number;
+                    }>;
+                    try {
+                      inventoryRows = await fetchInventoriesForProductIds(
+                        productIds,
+                        invStoreId,
+                        { stockStatus: "all", signal: controller.signal }
+                      );
+                    } catch (inventoryError: any) {
+                      if (isAbortError(inventoryError) || controller.signal.aborted) {
+                        return;
+                      }
+                      throw inventoryError;
+                    }
+                    if (controller.signal.aborted) return;
+                    // Consulta exitosa y completa: ausencia de fila = 0 al resolver qty.
+                    stockByProductId = stockByStoreMapFromInventoryRows(
+                      inventoryRows,
+                      inventoryListStoreScope === "all"
+                        ? authorizedStoreIds
+                        : [inventoryListStoreScope]
+                    );
+                  }
+
+                  const scopedItems = buildInventoryListPdfItems({
+                    products: catalogProducts,
+                    stockByProductId,
+                    storeScope: inventoryListStoreScope,
+                    availability: inventoryListAvailability,
+                    authorizedStoreIds,
+                  });
+
+                  if (scopedItems.length === 0) {
+                    toast({
+                      title: "Sin productos",
+                      description:
+                        "No hay productos que cumplan categoría, sucursal y disponibilidad seleccionadas.",
+                      variant: "warning",
+                    });
+                    return;
+                  }
+
+                  // Orden PDF por categoría (ST / phones / accessories / all).
+                  // No altera listados ni búsquedas de la pantalla Almacén.
+                  const ordered = sortInventoryListForPdf(
+                    inventoryListCategory,
+                    scopedItems
+                  );
+
+                  const storeLabel = inventoryListStoreScopeLabel(
+                    inventoryListStoreScope,
+                    pdfStores
+                  );
+                  const availabilityLabel = inventoryListAvailabilityLabel(
+                    inventoryListAvailability
+                  );
 
                   await downloadInventoryListPDF({
-                    items,
+                    items: ordered,
                     category: inventoryListCategory,
+                    storeLabel,
+                    availabilityLabel,
                   });
 
                   setShowInventoryListDialog(false);
@@ -1148,12 +1360,18 @@ export const AlmacenPage: React.FC = () => {
                     variant: "success",
                   });
                 } catch (e: any) {
+                  if (isAbortError(e) || inventoryListAbortRef.current?.signal.aborted) {
+                    return;
+                  }
                   toast({
                     title: "Error",
                     description: e?.message || "No se pudo generar el PDF.",
                     variant: "destructive",
                   });
                 } finally {
+                  if (inventoryListAbortRef.current === controller) {
+                    inventoryListAbortRef.current = null;
+                  }
                   setGeneratingInventoryList(false);
                 }
               }}
