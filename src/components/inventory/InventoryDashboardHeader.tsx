@@ -26,6 +26,18 @@ import { useStore } from '@/contexts/StoreContext';
 import { formatCurrency } from '@/utils/currency';
 import { getCategoryLabel } from '@/constants/categories';
 import type { StockPresence } from '@/utils/inventoryCatalogFetch';
+import type {
+  FilteredInventorySummary,
+  QuantitativeIndicatorState,
+} from '@/utils/inventoryHeaderSummary';
+
+/** Indicadores cuantitativos calculados por Almacén sobre el conjunto filtrado. */
+export interface InventoryQuantitativeIndicators {
+  state: QuantitativeIndicatorState;
+  summary: FilteredInventorySummary;
+  /** Hay búsqueda/filtros activos (los valores monetarios siguen siendo generales). */
+  isFiltered: boolean;
+}
 
 interface InventoryDashboardHeaderProps {
   searchTerm: string;
@@ -35,6 +47,8 @@ interface InventoryDashboardHeaderProps {
   stockStatus: StockPresence;
   onStockStatusChange: (value: StockPresence) => void;
   stockStatusDisabled?: boolean;
+  /** Si no se provee, las tarjetas cuantitativas usan el RPC general (comportamiento previo). */
+  quantitative?: InventoryQuantitativeIndicators;
 }
 
 export const InventoryDashboardHeader: React.FC<InventoryDashboardHeaderProps> = ({
@@ -45,6 +59,7 @@ export const InventoryDashboardHeader: React.FC<InventoryDashboardHeaderProps> =
   stockStatus,
   onStockStatusChange,
   stockStatusDisabled = false,
+  quantitative,
 }) => {
   const { availableStores, selectedStoreId } = useStore();
   const { data, loading, error } = useInventoryFinancialSummary(selectedStoreId);
@@ -58,10 +73,37 @@ export const InventoryDashboardHeader: React.FC<InventoryDashboardHeaderProps> =
     ? ((data?.out_of_stock_count || 0) / totalProducts * 100).toFixed(1)
     : '0';
 
-  // Top 3 categorías
+  // Top 3 categorías (financiero general; copia para no mutar el estado del hook)
   const topCategories = data?.category_breakdown
-    .sort((a, b) => b.total_retail_value - a.total_retail_value)
-    .slice(0, 3) || [];
+    ? [...data.category_breakdown]
+        .sort((a, b) => b.total_retail_value - a.total_retail_value)
+        .slice(0, 3)
+    : [];
+
+  // Indicadores cuantitativos: conjunto filtrado de Almacén (si se provee) o RPC general.
+  const useFiltered = Boolean(quantitative);
+  const qState = quantitative?.state ?? 'ready';
+  const qReady = qState === 'ready';
+  const qSummary = quantitative?.summary;
+  const isFiltered = Boolean(quantitative?.isFiltered);
+  const formatQty = (value: number) => (qReady ? value.toLocaleString() : '—');
+  const qNote = (readyText: string) =>
+    qState === 'error'
+      ? 'Inventario no disponible: error de carga'
+      : qState === 'loading'
+        ? 'Actualizando…'
+        : readyText;
+  const referencesLabel = qSummary
+    ? `${qSummary.referenceCount.toLocaleString()} ${qSummary.referenceCount === 1 ? 'referencia' : 'referencias'}`
+    : '';
+  const filteredOutOfStock = useFiltered ? qSummary!.outOfStockCount : (data?.out_of_stock_count || 0);
+  const filteredOutOfStockPct = useFiltered
+    ? (qSummary!.referenceCount > 0
+        ? ((qSummary!.outOfStockCount / qSummary!.referenceCount) * 100).toFixed(1)
+        : '0')
+    : outOfStockPercentage;
+  const filteredLowStock = useFiltered ? qSummary!.lowStockCount : (data?.critical_stock_count || 0);
+  const filteredUnits = useFiltered ? qSummary!.totalUnits : totalUnits;
 
   // Skeleton de carga
   if (loading) {
@@ -130,6 +172,11 @@ export const InventoryDashboardHeader: React.FC<InventoryDashboardHeaderProps> =
                 <p className="text-xs text-white/90">
                   {statsData.totalProducts} productos registrados
                 </p>
+                {useFiltered && isFiltered && (
+                  <p className="text-[11px] text-white/70 mt-1">
+                    Valor general de la sucursal (no responde a la búsqueda)
+                  </p>
+                )}
               </div>
             </div>
           </CardContent>
@@ -147,10 +194,17 @@ export const InventoryDashboardHeader: React.FC<InventoryDashboardHeaderProps> =
                   <p className="text-sm font-medium text-white/90">Productos Sin Stock</p>
                 </div>
                 <p className="text-2xl font-bold text-white mb-1">
-                  {statsData.outOfStock}
+                  {useFiltered ? formatQty(filteredOutOfStock) : statsData.outOfStock}
                 </p>
                 <p className="text-xs text-white/90 mb-2">
-                  {statsData.outOfStockPercentage}% del total
+                  {useFiltered
+                    ? qNote(
+                        `${filteredOutOfStockPct}% de ${referencesLabel}${isFiltered ? ' coincidentes' : ''}` +
+                          (qSummary && qSummary.withoutInventoryRecordCount > 0
+                            ? ` · ${qSummary.withoutInventoryRecordCount} sin registro de inventario`
+                            : '')
+                      )
+                    : `${statsData.outOfStockPercentage}% del total`}
                 </p>
                 <Badge className="bg-red-100 text-red-800 border-red-300">
                   Requiere atención inmediata
@@ -172,10 +226,12 @@ export const InventoryDashboardHeader: React.FC<InventoryDashboardHeaderProps> =
                   <p className="text-sm font-medium text-white/90">Stock Bajo</p>
                 </div>
                 <p className="text-2xl font-bold text-white mb-1">
-                  {statsData.lowStock}
+                  {useFiltered ? formatQty(filteredLowStock) : statsData.lowStock}
                 </p>
                 <p className="text-xs text-white/90 mb-2">
-                  {statsData.lowStock} críticos
+                  {useFiltered
+                    ? qNote(`De ${referencesLabel}${isFiltered ? ' coincidentes' : ''} (1–5 uds)`)
+                    : `${statsData.lowStock} críticos`}
                 </p>
                 <Badge className="bg-yellow-100 text-yellow-800 border-yellow-300">
                   Reabastecimiento recomendado
@@ -197,11 +253,23 @@ export const InventoryDashboardHeader: React.FC<InventoryDashboardHeaderProps> =
                   <p className="text-sm font-medium text-white/90">Unidades en Stock</p>
                 </div>
                 <p className="text-2xl font-bold text-white mb-1">
-                  {statsData.totalUnits.toLocaleString()}
+                  {useFiltered ? formatQty(filteredUnits) : statsData.totalUnits.toLocaleString()}
                 </p>
                 <p className="text-xs text-white/90">
-                  Unidades en total
+                  {useFiltered
+                    ? qNote(
+                        isFiltered
+                          ? `Unidades en ${referencesLabel} coincidentes`
+                          : `Unidades en total (${referencesLabel})`
+                      )
+                    : 'Unidades en total'}
                 </p>
+                {useFiltered && qReady && qSummary && qSummary.negativeCount > 0 && (
+                  <p className="text-[11px] text-red-300 mt-1">
+                    ⚠ {qSummary.negativeCount} {qSummary.negativeCount === 1 ? 'referencia' : 'referencias'} con
+                    cantidad negativa ({qSummary.negativeUnits.toLocaleString()} uds)
+                  </p>
+                )}
               </div>
             </div>
           </CardContent>
@@ -209,6 +277,11 @@ export const InventoryDashboardHeader: React.FC<InventoryDashboardHeaderProps> =
       </div>
 
       {/* SECCIÓN 2: DESGLOSE POR CATEGORÍA (Grid de 3 Columnas) */}
+      {useFiltered && isFiltered && (
+        <p className="text-xs text-white/70 -mb-3">
+          Desglose por categoría: valores generales de la sucursal (no filtrados por la búsqueda).
+        </p>
+      )}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         {topCategories.map((category, index) => {
           // 🔥 NUEVO: Determinar ícono y color según categoría

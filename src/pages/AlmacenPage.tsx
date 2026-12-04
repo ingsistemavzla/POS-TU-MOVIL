@@ -56,6 +56,14 @@ import {
   type InventoryListAvailability,
   type InventoryListStoreScope,
 } from '@/utils/inventoryListPdfFilters';
+import {
+  applyRawStockEdit,
+  attachRawStockToProducts,
+  buildInventoryScopeKey,
+  payloadHasRawStock,
+  resolveQuantitativeState,
+  summarizeFilteredInventory,
+} from '@/utils/inventoryHeaderSummary';
 import { AlmacenTableSkeleton } from '@/components/inventory/InventoryLoadingSkeletons';
 import { useClientPagination } from '@/hooks/useClientPagination';
 import { ListPaginationBar } from '@/components/ui/ListPaginationBar';
@@ -92,6 +100,9 @@ interface Product {
   created_at: string;
   total_stock?: number;
   stockByStore?: Record<string, number>;
+  /** Cantidades reales sin clamp (solo Almacén; ver inventoryHeaderSummary.ts). */
+  raw_total_stock?: number;
+  raw_stock_by_store?: Record<string, number>;
 }
 
 interface Store {
@@ -117,6 +128,10 @@ export const AlmacenPage: React.FC = () => {
     markDataReady,
   } = useMinimumLoadingPresentation();
   const [products, setProducts] = useState<Product[]>([]);
+  // Ámbito (empresa|sucursal|categoría|disponibilidad) al que pertenecen `products`.
+  const [loadedScopeKey, setLoadedScopeKey] = useState<string | null>(null);
+  // Ámbito cuya carga de inventario falló (los KPIs cuantitativos no muestran ceros).
+  const [inventoryErrorScopeKey, setInventoryErrorScopeKey] = useState<string | null>(null);
   const [stores, setStores] = useState<Store[]>([]);
   const [loading, setLoading] = useState(false);
   const [isRefetching, setIsRefetching] = useState(false);
@@ -156,11 +171,13 @@ export const AlmacenPage: React.FC = () => {
     const signal = opts?.signal;
     const isCurrent = () => gen === fetchGenRef.current && !signal?.aborted;
     let presentationOutcome: 'success' | 'error' | 'abort' | null = 'success';
+    let attemptedScopeKey: string | null = null;
 
     try {
       if (!userProfile?.company_id) {
         if (isCurrent()) {
           setProducts([]);
+          setLoadedScopeKey(null);
           setLoading(false);
           setIsRefetching(false);
         }
@@ -171,6 +188,13 @@ export const AlmacenPage: React.FC = () => {
       const companyId = userProfile.company_id;
       const catalogStoreId = activeStoreId ?? 'all';
       const catalogStockStatus: StockPresence = activeStoreId ? stockStatus : 'all';
+      const scopeKey = buildInventoryScopeKey({
+        companyId,
+        storeId: catalogStoreId,
+        category: categoryFilter,
+        stockStatus: catalogStockStatus,
+      });
+      attemptedScopeKey = scopeKey;
 
       const sessionCached = readInventoryPageCache(companyId, catalogStoreId, categoryFilter, catalogStockStatus, {
         allowStale: true,
@@ -179,6 +203,8 @@ export const AlmacenPage: React.FC = () => {
 
       if (isCurrent() && sessionCached && !hasLocalData) {
         setProducts(sessionCached.products as Product[]);
+        setLoadedScopeKey(scopeKey);
+        setInventoryErrorScopeKey(null);
         setStoreInventories(sessionCached.storeInventories as Record<string, StoreInventory[]>);
         setLoading(false);
       }
@@ -256,6 +282,8 @@ export const AlmacenPage: React.FC = () => {
 
       const productIds = productsData.map((p) => p.id);
       let inventoryData: Array<{ product_id: string; store_id: string; qty: number }> = [];
+      // true = consulta de inventario fallida: cantidades desconocidas, NO ceros reales.
+      let inventoryFailed = false;
       try {
         inventoryData = await fetchInventoriesForProductIds(productIds, catalogStoreId, {
           stockStatus: catalogStockStatus,
@@ -266,6 +294,7 @@ export const AlmacenPage: React.FC = () => {
           presentationOutcome = 'abort';
           return;
         }
+        inventoryFailed = true;
         console.error('Error fetching inventory:', inventoryError);
         if (isCurrent()) {
           toast({
@@ -298,17 +327,28 @@ export const AlmacenPage: React.FC = () => {
         return;
       }
 
-      setProducts(productsWithStock as Product[]);
+      // Cantidades reales (sin clamp) solo tras consulta exitosa y completa.
+      // Si falló, los productos quedan sin cantidades originales (= desconocido).
+      const productsForState = inventoryFailed
+        ? productsWithStock
+        : attachRawStockToProducts(productsWithStock, inventoryData);
+
+      setProducts(productsForState as Product[]);
+      setLoadedScopeKey(scopeKey);
+      setInventoryErrorScopeKey(inventoryFailed ? scopeKey : null);
       setStoreInventories(inventoriesByProduct as Record<string, StoreInventory[]>);
 
-      writeInventoryPageCache(
-        companyId,
-        catalogStoreId,
-        productsWithStock,
-        inventoriesByProduct,
-        categoryFilter,
-        catalogStockStatus
-      );
+      // No persistir inventario sintético (ceros por error de carga) en la caché.
+      if (!inventoryFailed) {
+        writeInventoryPageCache(
+          companyId,
+          catalogStoreId,
+          productsForState,
+          inventoriesByProduct,
+          categoryFilter,
+          catalogStockStatus
+        );
+      }
     } catch (error) {
       if (isAbortError(error) || signal?.aborted) {
         presentationOutcome = 'abort';
@@ -317,6 +357,7 @@ export const AlmacenPage: React.FC = () => {
       console.error('Error in fetchData:', error);
       presentationOutcome = 'error';
       if (isCurrent()) {
+        setInventoryErrorScopeKey(attemptedScopeKey);
         toast({
           title: 'Error',
           description: 'Error al cargar los datos',
@@ -341,6 +382,15 @@ export const AlmacenPage: React.FC = () => {
     const cached = readInventoryPageCache(companyId, catalogStoreId, categoryFilter, catalogStockStatus, { allowStale: true });
     if (!cached) return;
     setProducts(cached.products as Product[]);
+    setLoadedScopeKey(
+      buildInventoryScopeKey({
+        companyId,
+        storeId: catalogStoreId,
+        category: categoryFilter,
+        stockStatus: catalogStockStatus,
+      })
+    );
+    setInventoryErrorScopeKey(null);
     setStoreInventories(cached.storeInventories as Record<string, StoreInventory[]>);
     setLoading(false);
   }, [userProfile?.company_id, categoryFilter, activeStoreId, stockStatus]);
@@ -361,14 +411,17 @@ export const AlmacenPage: React.FC = () => {
     prevCatalogStoreRef.current = catalogStoreId;
     beginPresentation(reason);
 
-    const { status } = inspectInventoryPageCache(
+    const { status, payload: cachedPayload } = inspectInventoryPageCache(
       userProfile.company_id,
       catalogStoreId,
       categoryFilter,
       catalogStockStatus
     );
     // FRESH exact-key: layout ya pintó ese payload; no relanzar catálogo.
-    if (status === 'fresh') {
+    // Excepción: la caché es compartida con Artículos, que no guarda cantidades
+    // originales; sin ellas los KPIs cuantitativos serían desconocidos, así que se
+    // refresca por la ruta existente (reutiliza la caché en memoria de inventario).
+    if (status === 'fresh' && cachedPayload && payloadHasRawStock(cachedPayload.products)) {
       setLoading(false);
       setIsRefetching(false);
       markDataReady('success');
@@ -453,7 +506,11 @@ export const AlmacenPage: React.FC = () => {
           const nextByStore = { ...(p.stockByStore || {}) };
           nextByStore[storeId] = newQty;
           const total = Object.values(nextByStore).reduce((s, q) => s + (q || 0), 0);
-          return { ...p, stockByStore: nextByStore, total_stock: total };
+          return applyRawStockEdit(
+            { ...p, stockByStore: nextByStore, total_stock: total },
+            storeId,
+            newQty
+          );
         })
       );
 
@@ -685,6 +742,31 @@ export const AlmacenPage: React.FC = () => {
     });
   }, [products, debouncedSearchTerm, categoryFilter, lowStockOnly, sortBy, sortOrder, activeStoreId]);
 
+  // Indicadores cuantitativos: MISMO conjunto filtrado que la tabla (antes de paginar).
+  const filteredSummary = useMemo(
+    () => summarizeFilteredInventory(filteredProducts),
+    [filteredProducts]
+  );
+  const currentInventoryScopeKey = userProfile?.company_id
+    ? buildInventoryScopeKey({
+        companyId: userProfile.company_id,
+        storeId: activeStoreId ?? 'all',
+        category: categoryFilter,
+        stockStatus: activeStoreId ? stockStatus : 'all',
+      })
+    : null;
+  const quantitativeState = resolveQuantitativeState({
+    currentScopeKey: currentInventoryScopeKey,
+    loadedScopeKey,
+    errorScopeKey: inventoryErrorScopeKey,
+    summary: filteredSummary,
+  });
+  const hasActiveFilters =
+    debouncedSearchTerm !== '' ||
+    categoryFilter !== 'all' ||
+    lowStockOnly ||
+    (Boolean(activeStoreId) && stockStatus !== 'all');
+
   const isFilterPending = searchTerm !== debouncedSearchTerm;
 
   const paginationResetKey = `${debouncedSearchTerm}|${categoryFilter}|${stockStatus}|${lowStockOnly}|${sortBy}|${sortOrder}`;
@@ -742,6 +824,11 @@ export const AlmacenPage: React.FC = () => {
         stockStatus={stockStatus}
         onStockStatusChange={setStockStatus}
         stockStatusDisabled={!activeStoreId}
+        quantitative={{
+          state: quantitativeState,
+          summary: filteredSummary,
+          isFiltered: hasActiveFilters,
+        }}
       />
 
       {/* Tabla de Productos */}
