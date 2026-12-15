@@ -2,6 +2,7 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { getCategoryLabel } from '@/constants/categories';
 import { PriceListParams } from '@/components/web/PriceListModal';
+import { computeWebNationalFinalUsd, type WebNationalPriceSettings } from '@/utils/webNationalPrice';
 
 interface ProductForPriceList {
   id: string;
@@ -12,16 +13,8 @@ interface ProductForPriceList {
   web_visible: boolean;
 }
 
-/** Tasas para inflado web. Métodos excluyentes:
- *  RATE: P_final = P_base * (web_adjustment_rate / manual_bcv_rate)
- *  PERCENTAGE: P_final = P_base * (1 + web_tax_percentage / 100)
- */
-export interface WebPricingSettings {
-  web_adjustment_method?: 'RATE' | 'PERCENTAGE';
-  web_adjustment_rate?: number;
-  manual_bcv_rate?: number;
-  web_tax_percentage?: number;
-}
+/** Tasas para precio nacional WEB (comercial + financiamiento). */
+export type WebPricingSettings = WebNationalPriceSettings;
 
 // Función para agregar logo centrado (similar a otros reportes)
 function addLogo(doc: jsPDF, y: number, maxWidth: number = 25): number {
@@ -50,31 +43,9 @@ function addLogo(doc: jsPDF, y: number, maxWidth: number = 25): number {
   }
 }
 
-function applyWebInflation(
-  salePriceUsd: number,
-  webPricing: WebPricingSettings | null | undefined
-): number {
-  if (!webPricing) return salePriceUsd;
-  const method = webPricing.web_adjustment_method ?? 'RATE';
-  if (method === 'PERCENTAGE') {
-    const pct = webPricing.web_tax_percentage ?? 0;
-    return salePriceUsd * (1 + pct / 100);
-  }
-  const adj = webPricing.web_adjustment_rate;
-  const bcv = webPricing.manual_bcv_rate;
-  if (!bcv || bcv <= 0 || adj == null || adj <= 0) return salePriceUsd;
-  return salePriceUsd * (adj / bcv);
-}
-
-/** Redondeo al entero más cercano (Base 1), igual que get_public_web_products_catalog: decimal >= 0.50 sube, < 0.50 baja */
-function roundToInteger(value: number): number {
-  if (!Number.isFinite(value)) return value;
-  return Math.round(value);
-}
-
 /**
  * Genera un PDF de lista de precios con los productos filtrados.
- * Si webPricing está presente, aplica inflado (solo para exportación web).
+ * Si webPricing está presente, aplica fórmula nacional WEB (solo modo NACIONAL).
  */
 export const generatePriceListPDF = async (
   products: ProductForPriceList[],
@@ -150,14 +121,16 @@ export const generatePriceListPDF = async (
   doc.text(`Fecha: ${dateStr}  |  Hora: ${timeStr}`, pageWidth / 2, currentY, { align: 'center' });
   currentY += 8;
 
-  // Precio USD según modo: INTERNACIONAL = POS (sin inflado), NACIONAL = inflado + redondeo al entero
+  // Precio USD: INTERNACIONAL = POS; NACIONAL = comercial + Base 1 + financiamiento (helper compartido)
   const isNacional = params.priceMode === 'NACIONAL';
   const precioColumnLabel = isNacional ? 'PRECIO N' : 'PRECIO I';
+  const financingPct = webPricing?.web_financing_percentage ?? 0;
+  const nacionalHasDecimals = isNacional && !!webPricing && Number(financingPct) > 0;
 
   // Preparar datos de la tabla: Producto | Stock | Cashea | Krece | Precio (USD al final)
   const tableData = products.map((product) => {
     const precioUsd = isNacional && webPricing
-      ? roundToInteger(applyWebInflation(product.sale_price_usd, webPricing))
+      ? computeWebNationalFinalUsd(product.sale_price_usd, webPricing)
       : product.sale_price_usd;
     const stockTotal = product.total_stock;
 
@@ -170,7 +143,7 @@ export const generatePriceListPDF = async (
       ? productName.substring(0, maxNameLength - 3) + '...'
       : productName;
 
-    const precioFormato = isNacional && webPricing ? precioUsd.toFixed(0) : precioUsd.toFixed(2);
+    const precioFormato = nacionalHasDecimals ? precioUsd.toFixed(2) : (isNacional && webPricing ? precioUsd.toFixed(0) : precioUsd.toFixed(2));
     return [
       truncatedName,
       stockTotal.toString(),

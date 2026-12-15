@@ -72,6 +72,11 @@ import { downloadPriceListPDF, WebPricingSettings } from '@/utils/priceListPdfGe
 import { getBcvRate } from '@/utils/bcvRate';
 import { invalidateInventoryDerivedCaches } from '@/utils/invalidateInventoryDerivedCaches';
 import {
+  assertValidFinancingPercentage,
+  computeWebNationalFinalUsd,
+  computeWebNationalPriceBreakdown,
+} from '@/utils/webNationalPrice';
+import {
   optimizeProductImage,
   toCanonicalProductImageUrl,
 } from '@/utils/optimizeProductImage';
@@ -172,6 +177,7 @@ export const GestionWebPage: React.FC = () => {
   const [webAdjustmentMethod, setWebAdjustmentMethod] = useState<'RATE' | 'PERCENTAGE'>('RATE');
   const [webAdjustmentRate, setWebAdjustmentRate] = useState('');
   const [webTaxPercentage, setWebTaxPercentage] = useState('');
+  const [webFinancingPercentage, setWebFinancingPercentage] = useState('0');
   const [manualBcvRate, setManualBcvRate] = useState('');
   const [savingWebConfig, setSavingWebConfig] = useState(false);
   const [loadingBcvRate, setLoadingBcvRate] = useState(false);
@@ -182,6 +188,7 @@ export const GestionWebPage: React.FC = () => {
       setWebAdjustmentMethod((settings.web_adjustment_method ?? 'RATE') as 'RATE' | 'PERCENTAGE');
       setWebAdjustmentRate(settings.web_adjustment_rate != null ? String(settings.web_adjustment_rate) : '');
       setWebTaxPercentage(String(settings.web_tax_percentage ?? 0));
+      setWebFinancingPercentage(String(settings.web_financing_percentage ?? 0));
       const bcvVal = settings.manual_bcv_rate != null ? String(settings.manual_bcv_rate) : '';
       setManualBcvRate(bcvVal);
       // Si no hay valor guardado, cargar desde API (como el POS)
@@ -218,6 +225,7 @@ export const GestionWebPage: React.FC = () => {
       const bcv = manualBcvRate.trim() ? parseFloat(manualBcvRate) : null;
       const adj = webAdjustmentRate.trim() ? parseFloat(webAdjustmentRate) : null;
       const tax = parseFloat(webTaxPercentage);
+      const financingRaw = webFinancingPercentage.trim() === '' ? NaN : parseFloat(webFinancingPercentage);
 
       if (webAdjustmentMethod === 'RATE') {
         if (adj == null || isNaN(adj) || adj <= 0) {
@@ -235,16 +243,28 @@ export const GestionWebPage: React.FC = () => {
         }
       }
 
+      try {
+        assertValidFinancingPercentage(financingRaw);
+      } catch (err) {
+        toast({
+          title: "Error",
+          description: err instanceof Error ? err.message : "Porcentaje de financiamiento inválido",
+          variant: "destructive",
+        });
+        return;
+      }
+
       const ok = await updateSettings({
         web_adjustment_method: webAdjustmentMethod,
         web_adjustment_rate: webAdjustmentMethod === 'RATE' ? adj : null,
         web_tax_percentage: webAdjustmentMethod === 'PERCENTAGE' ? tax : 0,
         manual_bcv_rate: bcv,
+        web_financing_percentage: financingRaw,
       });
       if (ok) {
         toast({
           title: "Ajuste de precio web aplicado correctamente",
-          description: `Método: ${webAdjustmentMethod === 'RATE' ? 'Tasa Inversa' : 'Porcentaje'}. Precios en USD actualizados.`,
+          description: `Método: ${webAdjustmentMethod === 'RATE' ? 'Tasa Inversa' : 'Porcentaje'}. Financiamiento: ${financingRaw}%. Precios en USD actualizados.`,
           variant: "success",
         });
       }
@@ -255,70 +275,44 @@ export const GestionWebPage: React.FC = () => {
     }
   };
 
-  /** Redondeo al entero más cercano (Base 1), igual que get_public_web_products_catalog: decimal >= 0.50 sube, < 0.50 baja */
-  const roundToInteger = (value: number): number => {
-    if (!Number.isFinite(value)) return value;
-    return Math.round(value);
-  };
+  /** Settings en vivo desde inputs (preview) */
+  const liveWebPricingSettings = useMemo((): WebPricingSettings => {
+    const financingParsed = webFinancingPercentage.trim() === '' ? 0 : parseFloat(webFinancingPercentage);
+    const financing = Number.isFinite(financingParsed) && financingParsed >= 0 ? financingParsed : 0;
+    return {
+      web_adjustment_method: webAdjustmentMethod,
+      web_adjustment_rate: webAdjustmentRate.trim() ? parseFloat(webAdjustmentRate) : null,
+      manual_bcv_rate: manualBcvRate.trim() ? parseFloat(manualBcvRate) : null,
+      web_tax_percentage: webTaxPercentage.trim() ? parseFloat(webTaxPercentage) : 0,
+      web_financing_percentage: financing,
+    };
+  }, [webAdjustmentMethod, webAdjustmentRate, manualBcvRate, webTaxPercentage, webFinancingPercentage]);
 
-  /** Calcula el precio final web en USD según valores actuales de los inputs (previsualización en tiempo real) */
-  const computeWebPriceFinal = (salePriceUsd: number): number => {
-    let finalPrice = salePriceUsd;
-
-    if (webAdjustmentMethod === 'RATE') {
-      const adj = webAdjustmentRate.trim() ? parseFloat(webAdjustmentRate) : null;
-      const bcv = manualBcvRate.trim() ? parseFloat(manualBcvRate) : null;
-      if (adj && bcv && bcv > 0 && adj > 0) {
-        finalPrice = salePriceUsd * (adj / bcv);
-      }
-    } else {
-      const pct = parseFloat(webTaxPercentage) || 0;
-      if (pct > 0) {
-        finalPrice = salePriceUsd * (1 + pct / 100);
-      }
-    }
-
-    return roundToInteger(finalPrice);
-  };
-
-  /** Calcula el precio final web según lo GUARDADO en settings (para la tabla, no cambia al cambiar de tab) */
+  /** Precio final web según settings GUARDADOS (columna tabla; no cambia al editar sin guardar) */
   const computeWebPriceFinalFromSettings = (salePriceUsd: number): number => {
-    if (!settings) return roundToInteger(salePriceUsd);
+    return computeWebNationalFinalUsd(salePriceUsd, settings);
+  };
 
-    const method = settings.web_adjustment_method ?? 'RATE';
-    let finalPrice = salePriceUsd;
-
-    if (method === 'RATE') {
-      const adj = settings.web_adjustment_rate;
-      const bcv = settings.manual_bcv_rate;
-      if (adj && bcv && bcv > 0 && adj > 0) {
-        finalPrice = salePriceUsd * (adj / bcv);
-      }
-    } else {
-      const pct = settings.web_tax_percentage ?? 0;
-      if (pct > 0) {
-        finalPrice = salePriceUsd * (1 + pct / 100);
-      }
-    }
-
-    return roundToInteger(finalPrice);
+  const formatWebNationalDisplay = (finalUsd: number, financingPct: number): string => {
+    return financingPct > 0 ? finalUsd.toFixed(2) : finalUsd.toFixed(0);
   };
 
   /** Hay cambios sin guardar respecto a lo que está en settings */
   const hasUnsavedChanges = useMemo(() => {
     if (!settings) return false;
-    const method = settings.web_adjustment_method ?? 'RATE';
     const savedAdj = settings.web_adjustment_rate != null ? String(settings.web_adjustment_rate) : '';
     const savedTax = String(settings.web_tax_percentage ?? 0);
     const savedBcv = settings.manual_bcv_rate != null ? String(settings.manual_bcv_rate) : '';
     const savedMethod = (settings.web_adjustment_method ?? 'RATE') as 'RATE' | 'PERCENTAGE';
+    const savedFinancing = String(settings.web_financing_percentage ?? 0);
     return (
       webAdjustmentMethod !== savedMethod ||
       webAdjustmentRate !== savedAdj ||
       webTaxPercentage !== savedTax ||
-      manualBcvRate !== savedBcv
+      manualBcvRate !== savedBcv ||
+      webFinancingPercentage !== savedFinancing
     );
-  }, [settings, webAdjustmentMethod, webAdjustmentRate, webTaxPercentage, manualBcvRate]);
+  }, [settings, webAdjustmentMethod, webAdjustmentRate, webTaxPercentage, manualBcvRate, webFinancingPercentage]);
 
   /** Hay ajuste guardado en la tabla (para permitir Restablecer) */
   const hasSavedAdjustment = useMemo(() => {
@@ -1116,35 +1110,17 @@ export const GestionWebPage: React.FC = () => {
         web_visible: p.web_visible,
       }));
 
-      // Tasas web para inflado (solo exportación web - no afecta POS)
-      const method = settings?.web_adjustment_method ?? 'RATE';
-      const useRate = method === 'RATE' &&
-        settings?.web_adjustment_rate != null &&
-        settings?.manual_bcv_rate != null &&
-        settings.web_adjustment_rate > 0 &&
-        settings.manual_bcv_rate > 0;
-      const usePct = method === 'PERCENTAGE' &&
-        settings?.web_tax_percentage != null &&
-        settings.web_tax_percentage !== 0;
-      const webPricing: WebPricingSettings | null =
-        useRate
-          ? {
-              web_adjustment_method: 'RATE',
-              web_adjustment_rate: settings!.web_adjustment_rate!,
-              manual_bcv_rate: settings!.manual_bcv_rate!,
-              web_tax_percentage: 0,
-            }
-          : usePct
-            ? {
-                web_adjustment_method: 'PERCENTAGE',
-                web_tax_percentage: settings!.web_tax_percentage ?? 0,
-                manual_bcv_rate: (settings?.manual_bcv_rate && settings.manual_bcv_rate > 0)
-                  ? settings.manual_bcv_rate
-                  : undefined, // para columna BS en PDF
-              }
-            : null;
+      // Settings guardados: comercial + financiamiento (modo NACIONAL del PDF; no afecta POS)
+      const webPricing: WebPricingSettings | null = settings
+        ? {
+            web_adjustment_method: (settings.web_adjustment_method ?? 'RATE') as 'RATE' | 'PERCENTAGE',
+            web_adjustment_rate: settings.web_adjustment_rate,
+            manual_bcv_rate: settings.manual_bcv_rate,
+            web_tax_percentage: settings.web_tax_percentage ?? 0,
+            web_financing_percentage: settings.web_financing_percentage ?? 0,
+          }
+        : null;
 
-      // Generar y descargar PDF (aplica inflado si webPricing está configurado)
       await downloadPriceListPDF(productsForPDF, params, webPricing);
 
       toast({
@@ -1326,7 +1302,7 @@ export const GestionWebPage: React.FC = () => {
             <h3 className="text-sm font-semibold text-white/90 mb-3">Parámetros</h3>
             <div className="flex flex-wrap items-end gap-4">
               {webAdjustmentMethod === 'RATE' && (
-                <div className="min-w-[140px]">
+                <div className="w-[140px] shrink-0">
                   <Label className="text-xs font-medium text-white/80">BCV (Interno)</Label>
                   <Input
                     type="number"
@@ -1340,7 +1316,7 @@ export const GestionWebPage: React.FC = () => {
                 </div>
               )}
               {webAdjustmentMethod === 'PERCENTAGE' && (
-                <div className="min-w-[140px]">
+                <div className="w-[140px] shrink-0">
                   <Label className="text-xs font-medium text-white/80">Recargo % web</Label>
                   <Input
                     type="number"
@@ -1353,40 +1329,77 @@ export const GestionWebPage: React.FC = () => {
                   />
                 </div>
               )}
-              <div className="text-xs text-white/50 py-1">
-                <span className="text-white/70">Ejemplo:</span>{' '}
-                {webAdjustmentMethod === 'RATE' ? (
-                  (() => {
-                    const adj = webAdjustmentRate.trim() ? parseFloat(webAdjustmentRate) : null;
-                    const bcv = manualBcvRate.trim() ? parseFloat(manualBcvRate) : null;
-                    const pts = adj != null && bcv != null ? Math.round(adj - bcv) : null;
-                    const finalUsd = computeWebPriceFinal(100);
-                    return (
-                      <span className="text-emerald-400/90">
-                        $100 POS ({pts != null ? `${pts >= 0 ? '+' : ''}${pts} pts` : 'XX pts'}) → ${finalUsd.toFixed(0)} WEB
-                        {bcv != null && bcv > 0 && (
-                          <> (Bs. {(finalUsd * bcv).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})</>
-                        )}
-                      </span>
-                    );
-                  })()
-                ) : (
-                  (() => {
-                    const pct = parseFloat(webTaxPercentage) || 0;
-                    const finalUsd = computeWebPriceFinal(100);
-                    const bcv = manualBcvRate.trim() ? parseFloat(manualBcvRate) : null;
-                    return (
-                      <span className="text-emerald-400/90">
-                        $100 POS ({pct > 0 ? `+${pct.toFixed(1)}` : 'XX'}%) → ${finalUsd.toFixed(0)} WEB
-                        {bcv != null && bcv > 0 && (
-                          <> (Bs. {(finalUsd * bcv).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})</>
-                        )}
-                      </span>
-                    );
-                  })()
-                )}
+              <div
+                className="w-[140px] shrink-0"
+                title="Independiente del método comercial. No se altera con «Restablecer Ajustes»."
+              >
+                <Label className="text-xs font-medium text-white/80 leading-tight">
+                  Financiamiento adicional
+                </Label>
+                <div className="relative mt-1">
+                  <Input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={webFinancingPercentage}
+                    onChange={(e) => setWebFinancingPercentage(e.target.value)}
+                    placeholder="0"
+                    aria-label="Porcentaje adicional de financiamiento"
+                    className="glass-input pr-8"
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-y-0 right-2.5 flex items-center text-sm font-medium text-white/50"
+                  >
+                    %
+                  </span>
+                </div>
+              </div>
+              <div className="min-w-[220px] flex-1 basis-full sm:basis-auto">
+                {(() => {
+                  const b = computeWebNationalPriceBreakdown(150, liveWebPricingSettings);
+                  const bcv = manualBcvRate.trim() ? parseFloat(manualBcvRate) : null;
+                  const finLabel = formatWebNationalDisplay(b.nationalFinalUsd, b.financingPercentage);
+                  return (
+                    <div className="rounded-md border border-white/10 bg-black/20 px-3 py-2">
+                      <p className="text-[10px] uppercase tracking-wide text-white/45 mb-1.5">
+                        Desglose · ejemplo $150 POS
+                      </p>
+                      <dl className="space-y-1 text-xs text-white/65">
+                        <div className="flex justify-between gap-3">
+                          <dt>Original POS</dt>
+                          <dd className="tabular-nums text-white/80">${b.originalPosUsd.toFixed(2)}</dd>
+                        </div>
+                        <div className="flex justify-between gap-3">
+                          <dt>Nacional ajustado</dt>
+                          <dd className="tabular-nums text-white/80">${b.nationalAdjustedUsd.toFixed(0)}</dd>
+                        </div>
+                        <div className="flex justify-between gap-3">
+                          <dt>Incremento ({b.financingPercentage}%)</dt>
+                          <dd className="tabular-nums text-white/80">${b.financingIncrementUsd.toFixed(2)}</dd>
+                        </div>
+                        <div className="mt-1.5 flex justify-between gap-3 border-t border-emerald-500/25 pt-1.5">
+                          <dt className="font-semibold text-emerald-300">Nacional final WEB</dt>
+                          <dd className="text-right">
+                            <span className="block text-base font-bold tabular-nums text-emerald-300">
+                              ${finLabel}
+                            </span>
+                            {bcv != null && bcv > 0 && (
+                              <span className="block text-[10px] font-normal text-emerald-400/70">
+                                Bs. {(b.nationalFinalUsd * bcv).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </span>
+                            )}
+                          </dd>
+                        </div>
+                      </dl>
+                    </div>
+                  );
+                })()}
               </div>
             </div>
+            <p className="text-[10px] text-white/40 mt-2">
+              El financiamiento adicional es independiente del método comercial y no se altera con «Restablecer Ajustes».
+            </p>
           </div>
 
           {/* Acciones — esquina inferior derecha (solo Guardar) */}
@@ -1798,17 +1811,23 @@ export const GestionWebPage: React.FC = () => {
                         </div>
                       </TableCell>
 
-                      {/* USD (WEB) - Precio público (inflado + redondeo al entero, coherente con web y PDF) */}
+                      {/* USD (WEB) - nacional final (comercial + Base 1 + financiamiento), coherente con RPC/PDF */}
                       <TableCell>
                         <div className="text-right">
-                          <span className={cn(
-                            "font-semibold",
-                            computeWebPriceFinalFromSettings(product.sale_price_usd) !== product.sale_price_usd
-                              ? "text-amber-400"
-                              : "text-white/70"
-                          )}>
-                            ${computeWebPriceFinalFromSettings(product.sale_price_usd).toFixed(0)}
-                          </span>
+                          {(() => {
+                            const finalUsd = computeWebPriceFinalFromSettings(product.sale_price_usd);
+                            const finPct = settings?.web_financing_percentage ?? 0;
+                            return (
+                              <span className={cn(
+                                "font-semibold",
+                                finalUsd !== product.sale_price_usd
+                                  ? "text-amber-400"
+                                  : "text-white/70"
+                              )}>
+                                ${formatWebNationalDisplay(finalUsd, finPct)}
+                              </span>
+                            );
+                          })()}
                         </div>
                       </TableCell>
 
