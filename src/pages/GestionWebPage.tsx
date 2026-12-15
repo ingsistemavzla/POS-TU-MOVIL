@@ -293,8 +293,9 @@ export const GestionWebPage: React.FC = () => {
     return computeWebNationalFinalUsd(salePriceUsd, settings);
   };
 
-  const formatWebNationalDisplay = (finalUsd: number, financingPct: number): string => {
-    return financingPct > 0 ? finalUsd.toFixed(2) : finalUsd.toFixed(0);
+  /** Nacional definitivo R01: siempre entero USD (sin centavos). */
+  const formatWebNationalDisplay = (finalUsd: number): string => {
+    return finalUsd.toFixed(0);
   };
 
   /** Hay cambios sin guardar respecto a lo que está en settings */
@@ -1359,7 +1360,7 @@ export const GestionWebPage: React.FC = () => {
                 {(() => {
                   const b = computeWebNationalPriceBreakdown(150, liveWebPricingSettings);
                   const bcv = manualBcvRate.trim() ? parseFloat(manualBcvRate) : null;
-                  const finLabel = formatWebNationalDisplay(b.nationalFinalUsd, b.financingPercentage);
+                  const finLabel = formatWebNationalDisplay(b.nationalFinalUsd);
                   return (
                     <div className="rounded-md border border-white/10 bg-black/20 px-3 py-2">
                       <p className="text-[10px] uppercase tracking-wide text-white/45 mb-1.5">
@@ -1816,7 +1817,6 @@ export const GestionWebPage: React.FC = () => {
                         <div className="text-right">
                           {(() => {
                             const finalUsd = computeWebPriceFinalFromSettings(product.sale_price_usd);
-                            const finPct = settings?.web_financing_percentage ?? 0;
                             return (
                               <span className={cn(
                                 "font-semibold",
@@ -1824,7 +1824,7 @@ export const GestionWebPage: React.FC = () => {
                                   ? "text-amber-400"
                                   : "text-white/70"
                               )}>
-                                ${formatWebNationalDisplay(finalUsd, finPct)}
+                                ${formatWebNationalDisplay(finalUsd)}
                               </span>
                             );
                           })()}

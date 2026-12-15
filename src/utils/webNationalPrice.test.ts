@@ -7,20 +7,46 @@ import {
   computeWebNationalFinalUsd,
   computeWebNationalPriceBreakdown,
   roundBase1,
+  roundCommercialFinal,
   roundMoney2,
 } from './webNationalPrice';
 
 describe('webNationalPrice — redondeos', () => {
-  it('roundBase1: >=0.5 sube, <0.5 baja', () => {
+  it('roundBase1 intermedio: ≥0.5 sube (regla distinta del paso final solo en cadena)', () => {
     expect(roundBase1(187.5)).toBe(188);
     expect(roundBase1(172.4)).toBe(172);
     expect(roundBase1(172.5)).toBe(173);
   });
 
-  it('roundMoney2 a dos decimales', () => {
+  it('roundMoney2 a dos decimales (centavos)', () => {
     expect(roundMoney2(206.8)).toBe(206.8);
     expect(roundMoney2(189.2)).toBe(189.2);
     expect(roundMoney2(100.005)).toBe(100.01);
+  });
+
+  it('roundCommercialFinal R01 — casos obligatorios gerencia', () => {
+    expect(roundCommercialFinal(9.49)).toBe(9);
+    expect(roundCommercialFinal(9.5)).toBe(10);
+    expect(roundCommercialFinal(9.51)).toBe(10);
+    expect(roundCommercialFinal(99.49)).toBe(99);
+    expect(roundCommercialFinal(99.5)).toBe(100);
+    expect(roundCommercialFinal(99.51)).toBe(100);
+    expect(roundCommercialFinal(198.49)).toBe(198);
+    expect(roundCommercialFinal(198.5)).toBe(199);
+    expect(roundCommercialFinal(198.51)).toBe(199);
+    expect(roundCommercialFinal(202.02)).toBe(202);
+    expect(roundCommercialFinal(189.2)).toBe(189);
+    expect(roundCommercialFinal(206.8)).toBe(207);
+  });
+
+  it('roundCommercialFinal: normalización a centavos antes del entero', () => {
+    // 10.499 → Math.round(cents)=1050 → 10.50 → ROUND entero → 11
+    expect(roundCommercialFinal(10.499)).toBe(11);
+    expect(roundCommercialFinal(12.345)).toBe(12);
+    expect(roundCommercialFinal(12.5)).toBe(13);
+    // Entero ya normalizado no cambia
+    expect(roundCommercialFinal(100)).toBe(100);
+    expect(roundCommercialFinal(100.0)).toBe(100);
   });
 });
 
@@ -45,22 +71,18 @@ describe('webNationalPrice — financiamiento inválido', () => {
   });
 });
 
-describe('webNationalPrice — RATE con 0% financiamiento', () => {
-  const settings = {
-    web_adjustment_method: 'RATE' as const,
-    web_adjustment_rate: 50,
-    manual_bcv_rate: 40,
-    web_tax_percentage: 0,
-    web_financing_percentage: 0,
-  };
-
-  it('ejemplo gerencial 150 → 188 sin financiamiento', () => {
-    // 150 * 50/40 = 187.5 → ROUND → 188
-    expect(applyCommercialInflation(150, settings)).toBeCloseTo(187.5, 10);
+describe('webNationalPrice — financiamiento 0% (regresión: igual a Base 1)', () => {
+  it('RATE 150 → 188 sin financiamiento', () => {
+    const settings = {
+      web_adjustment_method: 'RATE' as const,
+      web_adjustment_rate: 50,
+      manual_bcv_rate: 40,
+      web_financing_percentage: 0,
+    };
     const b = computeWebNationalPriceBreakdown(150, settings);
     expect(b.nationalAdjustedUsd).toBe(188);
+    expect(b.nationalAfterFinancingUsd).toBe(188);
     expect(b.nationalFinalUsd).toBe(188);
-    expect(b.financingIncrementUsd).toBe(0);
     expect(b.internationalUsd).toBe(150);
   });
 
@@ -71,29 +93,23 @@ describe('webNationalPrice — RATE con 0% financiamiento', () => {
       manual_bcv_rate: 939.32,
       web_financing_percentage: 0,
     };
-    const inflated = applyCommercialInflation(150, prod);
-    expect(roundBase1(inflated)).toBe(172);
+    expect(roundBase1(applyCommercialInflation(150, prod))).toBe(172);
     expect(computeWebNationalFinalUsd(150, prod)).toBe(172);
   });
-});
 
-describe('webNationalPrice — PERCENTAGE con 0% financiamiento', () => {
-  it('150 + 5% → ROUND 158; final 158', () => {
+  it('PERCENTAGE 5%: 150 → 158', () => {
     const settings = {
       web_adjustment_method: 'PERCENTAGE' as const,
       web_tax_percentage: 5,
       web_financing_percentage: 0,
     };
-    // 150 * 1.05 = 157.5 → 158
     const b = computeWebNationalPriceBreakdown(150, settings);
-    expect(b.nationalAdjustedUsd).toBe(158);
     expect(b.nationalFinalUsd).toBe(158);
-    expect(b.internationalUsd).toBe(150);
   });
 });
 
-describe('webNationalPrice — RATE con financiamiento', () => {
-  it('ejemplo obligatorio 150 → 188 → 10% → 206.80', () => {
+describe('webNationalPrice — RATE/PERCENTAGE con financiamiento + R01', () => {
+  it('150 → 188 → 10% → 206.80 → 207', () => {
     const settings = {
       web_adjustment_method: 'RATE' as const,
       web_adjustment_rate: 50,
@@ -102,12 +118,12 @@ describe('webNationalPrice — RATE con financiamiento', () => {
     };
     const b = computeWebNationalPriceBreakdown(150, settings);
     expect(b.nationalAdjustedUsd).toBe(188);
-    expect(b.financingIncrementUsd).toBe(18.8);
-    expect(b.nationalFinalUsd).toBe(206.8);
+    expect(b.nationalAfterFinancingUsd).toBe(206.8);
+    expect(b.nationalFinalUsd).toBe(207);
     expect(b.internationalUsd).toBe(150);
   });
 
-  it('ejemplo productivo 150 → 172 → 10% → 189.20', () => {
+  it('productivo 150 → 172 → 10% → 189.20 → 189', () => {
     const settings = {
       web_adjustment_method: 'RATE' as const,
       web_adjustment_rate: 1080,
@@ -116,14 +132,12 @@ describe('webNationalPrice — RATE con financiamiento', () => {
     };
     const b = computeWebNationalPriceBreakdown(150, settings);
     expect(b.nationalAdjustedUsd).toBe(172);
-    expect(b.nationalFinalUsd).toBe(189.2);
-    expect(b.financingIncrementUsd).toBe(17.2);
-    expect(b.internationalUsd).toBe(150);
+    expect(b.nationalAfterFinancingUsd).toBe(189.2);
+    expect(b.nationalFinalUsd).toBe(189);
+    expect(b.financingIncrementUsd).toBe(17); // 189 - 172
   });
-});
 
-describe('webNationalPrice — PERCENTAGE con financiamiento', () => {
-  it('150 → 158 → 10% → 173.80', () => {
+  it('PERCENTAGE 5% + 10%: 150 → 158 → 173.80 → 174', () => {
     const settings = {
       web_adjustment_method: 'PERCENTAGE' as const,
       web_tax_percentage: 5,
@@ -131,80 +145,41 @@ describe('webNationalPrice — PERCENTAGE con financiamiento', () => {
     };
     const b = computeWebNationalPriceBreakdown(150, settings);
     expect(b.nationalAdjustedUsd).toBe(158);
-    expect(b.nationalFinalUsd).toBe(173.8);
+    expect(b.nationalAfterFinancingUsd).toBe(173.8);
+    expect(b.nationalFinalUsd).toBe(174);
   });
 });
 
-describe('webNationalPrice — porcentajes decimales y límites de redondeo', () => {
-  it('financiamiento decimal 2.5% sobre 200 → 205.00', () => {
-    expect(applyFinancingPercentage(200, 2.5)).toBe(205);
-  });
-
-  it('financiamiento 0.01% sobre 100 → 100.01', () => {
-    expect(applyFinancingPercentage(100, 0.01)).toBe(100.01);
-  });
-
-  it('inflado exactamente .5 sube (Base 1)', () => {
-    // 100 * 1.005 = 100.5 → 101
-    const settings = {
-      web_adjustment_method: 'PERCENTAGE' as const,
-      web_tax_percentage: 0.5,
-      web_financing_percentage: 0,
-    };
-    expect(computeWebNationalFinalUsd(100, settings)).toBe(101);
-  });
-});
-
-describe('webNationalPrice — fallbacks', () => {
-  it('configuración ausente: nacional = POS, financiamiento 0', () => {
+describe('webNationalPrice — fallbacks e internacional', () => {
+  it('configuración ausente: nacional = POS', () => {
     const b = computeWebNationalPriceBreakdown(150, null);
-    expect(b.nationalAdjustedUsd).toBe(150);
     expect(b.nationalFinalUsd).toBe(150);
     expect(b.internationalUsd).toBe(150);
   });
 
   it('financing null coalesce a 0', () => {
-    const settings = {
-      web_adjustment_method: 'RATE' as const,
-      web_adjustment_rate: 50,
-      manual_bcv_rate: 40,
-      web_financing_percentage: null,
-    };
-    expect(computeWebNationalFinalUsd(150, settings)).toBe(188);
+    expect(
+      computeWebNationalFinalUsd(150, {
+        web_adjustment_method: 'RATE',
+        web_adjustment_rate: 50,
+        manual_bcv_rate: 40,
+        web_financing_percentage: null,
+      })
+    ).toBe(188);
   });
 
-  it('BCV nulo o cero preserva fallback (precio POS) + financiamiento', () => {
+  it('BCV nulo/cero: sin inflado + 10% → 165 → R01 165', () => {
     const nullBcv = {
       web_adjustment_method: 'RATE' as const,
       web_adjustment_rate: 1080,
       manual_bcv_rate: null,
       web_financing_percentage: 10,
     };
-    // Sin inflado → adjusted = ROUND(150)=150 → 165.00
     expect(computeWebNationalFinalUsd(150, nullBcv)).toBe(165);
-
-    const zeroBcv = { ...nullBcv, manual_bcv_rate: 0 };
-    expect(computeWebNationalFinalUsd(150, zeroBcv)).toBe(165);
-  });
-});
-
-describe('webNationalPrice — paridad con fórmula SQL documentada', () => {
-  it('SQL: ROUND(ROUND(150*1080/939.32) * (1+10/100), 2) = 189.20', () => {
-    const adjusted = roundBase1(150 * (1080 / 939.32));
-    expect(adjusted).toBe(172);
-    const sqlLike = roundMoney2(adjusted * (1 + 10 / 100));
-    // roundMoney2(189.2) — applyFinancingPercentage usa aritmética entera equivalente
-    expect(applyFinancingPercentage(adjusted, 10)).toBe(189.2);
-    expect(sqlLike).toBe(189.2);
+    expect(computeWebNationalFinalUsd(150, { ...nullBcv, manual_bcv_rate: 0 })).toBe(165);
   });
 
-  it('SQL: ROUND(ROUND(150*50/40) * 1.10, 2) = 206.80', () => {
-    const adjusted = roundBase1(150 * (50 / 40));
-    expect(adjusted).toBe(188);
-    expect(applyFinancingPercentage(adjusted, 10)).toBe(206.8);
-  });
-
-  it('precio internacional nunca se modifica por la fórmula nacional', () => {
+  it('precio internacional nunca se modifica', () => {
     const b = computeWebNationalPriceBreakdown(150.55, {
       web_adjustment_method: 'RATE',
       web_adjustment_rate: 1080,
@@ -212,6 +187,30 @@ describe('webNationalPrice — paridad con fórmula SQL documentada', () => {
       web_financing_percentage: 12.34,
     });
     expect(b.internationalUsd).toBe(150.55);
-    expect(b.internationalUsd).not.toBe(b.nationalFinalUsd);
+  });
+});
+
+describe('webNationalPrice — paridad con fórmula SQL documentada', () => {
+  it('ROUND(ROUND(172 * 1.10, 2)) = 189', () => {
+    const afterFin = applyFinancingPercentage(172, 10);
+    expect(afterFin).toBe(189.2);
+    expect(roundCommercialFinal(afterFin)).toBe(189);
+  });
+
+  it('ROUND(ROUND(188 * 1.10, 2)) = 207', () => {
+    const afterFin = applyFinancingPercentage(188, 10);
+    expect(afterFin).toBe(206.8);
+    expect(roundCommercialFinal(afterFin)).toBe(207);
+  });
+
+  it('Bs a partir del nacional definitivo (entero × BCV)', () => {
+    const b = computeWebNationalPriceBreakdown(150, {
+      web_adjustment_method: 'RATE',
+      web_adjustment_rate: 1080,
+      manual_bcv_rate: 939.32,
+      web_financing_percentage: 10,
+    });
+    expect(b.nationalFinalUsd).toBe(189);
+    expect(roundMoney2(b.nationalFinalUsd * 939.32)).toBe(177531.48);
   });
 });

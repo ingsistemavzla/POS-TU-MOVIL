@@ -121,11 +121,9 @@ export const generatePriceListPDF = async (
   doc.text(`Fecha: ${dateStr}  |  Hora: ${timeStr}`, pageWidth / 2, currentY, { align: 'center' });
   currentY += 8;
 
-  // Precio USD: INTERNACIONAL = POS; NACIONAL = comercial + Base 1 + financiamiento (helper compartido)
+  // Precio USD: INTERNACIONAL = POS; NACIONAL = helper (Base 1 + financiamiento + R01 entero)
   const isNacional = params.priceMode === 'NACIONAL';
   const precioColumnLabel = isNacional ? 'PRECIO N' : 'PRECIO I';
-  const financingPct = webPricing?.web_financing_percentage ?? 0;
-  const nacionalHasDecimals = isNacional && !!webPricing && Number(financingPct) > 0;
 
   // Preparar datos de la tabla: Producto | Stock | Cashea | Krece | Precio (USD al final)
   const tableData = products.map((product) => {
@@ -143,7 +141,8 @@ export const generatePriceListPDF = async (
       ? productName.substring(0, maxNameLength - 3) + '...'
       : productName;
 
-    const precioFormato = nacionalHasDecimals ? precioUsd.toFixed(2) : (isNacional && webPricing ? precioUsd.toFixed(0) : precioUsd.toFixed(2));
+    // Nacional R01: entero sin centavos. Internacional: 2 decimales POS.
+    const precioFormato = isNacional && webPricing ? precioUsd.toFixed(0) : precioUsd.toFixed(2);
     return [
       truncatedName,
       stockTotal.toString(),

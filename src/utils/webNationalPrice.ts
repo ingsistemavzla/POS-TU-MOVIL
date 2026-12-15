@@ -1,6 +1,6 @@
 /**
- * Precio nacional WEB: fórmula comercial (RATE|PERCENTAGE) + ROUND Base 1
- * + porcentaje adicional de financiamiento (2 decimales).
+ * Precio nacional WEB:
+ * comercial (RATE|PERCENTAGE) → ROUND Base 1 → financiamiento → centavos → ROUND entero.
  * Debe coincidir con get_public_web_products_catalog.
  */
 
@@ -19,39 +19,49 @@ export interface WebNationalPriceBreakdown {
   originalPosUsd: number;
   /** Tras fórmula comercial + ROUND Base 1 (entero) */
   nationalAdjustedUsd: number;
-  /** Porcentaje aplicado (0 si ausente/inválido tratado como ausente en coalesce) */
+  /** Porcentaje aplicado (0 si ausente) */
   financingPercentage: number;
-  /** final - adjusted */
+  /** final - adjusted (en USD, tras redondeo final) */
   financingIncrementUsd: number;
-  /** ROUND(adjusted × (1 + pct/100), 2) */
+  /**
+   * Precio tras financiamiento, normalizado a 2 decimales (centavos),
+   * antes del ROUND final a entero.
+   */
+  nationalAfterFinancingUsd: number;
+  /** ROUND convencional a entero (≥0.50 sube) — precio nacional definitivo */
   nationalFinalUsd: number;
   /** Igual al POS, sin inflado ni financiamiento */
   internationalUsd: number;
 }
 
-/** ROUND al entero más cercano (Base 1), equivalente a ROUND() de Postgres. */
+/** ROUND al entero más cercano (Base 1), equivalente a ROUND() de Postgres. ≥0.5 sube. */
 export function roundBase1(value: number): number {
   if (!Number.isFinite(value)) return value;
   return Math.round(value);
 }
 
 /**
- * ROUND(value, 2) con aritmética en centavos para evitar errores de coma flotante
- * en el paso de financiamiento (p. ej. 172 × 1.10 → 189.20).
+ * Normaliza a centavos (2 decimales), equivalente a ROUND(value, 2) en NUMERIC.
+ * Aritmética en enteros para evitar residuos de coma flotante.
  */
 export function roundMoney2(value: number): number {
   if (!Number.isFinite(value)) return value;
   return Math.round(value * 100) / 100;
 }
 
-/** Techo del tipo PostgreSQL NUMERIC(5,2) con CHECK >= 0 (no es tope comercial de negocio). */
+/**
+ * Redondeo comercial final R01: normaliza a centavos y ROUND convencional a entero.
+ * ≥ 0.50 → arriba; < 0.50 → abajo. Paridad con ROUND(ROUND(v, 2)) en PostgreSQL.
+ */
+export function roundCommercialFinal(value: number): number {
+  if (!Number.isFinite(value)) return value;
+  const cents = Math.round(value * 100);
+  return Math.round(cents / 100);
+}
+
+/** Techo del tipo PostgreSQL NUMERIC(5,2) con CHECK ≥ 0. */
 export const WEB_FINANCING_PERCENTAGE_MAX = 999.99;
 
-/**
- * Valida porcentaje de financiamiento para persistencia/UI.
- * Ausente/null no se valida aquí: use coalesceFinancingPercentage.
- * Alineado con CHECK de system_settings.web_financing_percentage.
- */
 export function assertValidFinancingPercentage(value: number): void {
   if (!Number.isFinite(value)) {
     throw new Error('El porcentaje de financiamiento debe ser un número finito');
@@ -66,7 +76,6 @@ export function assertValidFinancingPercentage(value: number): void {
   }
 }
 
-/** COALESCE(pct, 0); rechaza negativos y no finitos lanzando error. */
 export function coalesceFinancingPercentage(value: number | null | undefined): number {
   if (value == null) return 0;
   assertValidFinancingPercentage(value);
@@ -89,7 +98,6 @@ export function applyCommercialInflation(
   if (method === 'PERCENTAGE') {
     const pct = settings.web_tax_percentage ?? 0;
     if (!Number.isFinite(pct) || pct === 0) return salePriceUsd;
-    // Evitar 100 * 1.005 → 100.499999… (rompería ROUND Base 1 en el límite .5)
     const pctBasis = Math.round(pct * 100);
     return (salePriceUsd * (10000 + pctBasis)) / 10000;
   }
@@ -103,8 +111,8 @@ export function applyCommercialInflation(
 }
 
 /**
- * precio_final = ROUND(nacional_ajustado × (1 + pct/100), 2)
- * Usa factor en centésimas de punto porcentual para paridad con SQL.
+ * Financiamiento → normalización a centavos (aún sin ROUND final a entero).
+ * factor en centésimas de punto porcentual para paridad con SQL.
  */
 export function applyFinancingPercentage(
   nationalAdjustedUsd: number,
@@ -113,7 +121,6 @@ export function applyFinancingPercentage(
   const pct = coalesceFinancingPercentage(financingPercentage);
   if (pct === 0) return roundMoney2(nationalAdjustedUsd);
 
-  // pct con 2 decimales → basis (10.55% → 1055); factor = (10000+basis)/10000
   const pctBasis = Math.round(pct * 100);
   return Math.round((nationalAdjustedUsd * (10000 + pctBasis)) / 100) / 100;
 }
@@ -128,7 +135,11 @@ export function computeWebNationalPriceBreakdown(
   const financingPercentage = settings?.web_financing_percentage == null
     ? 0
     : coalesceFinancingPercentage(settings.web_financing_percentage);
-  const nationalFinalUsd = applyFinancingPercentage(nationalAdjustedUsd, financingPercentage);
+  const nationalAfterFinancingUsd = applyFinancingPercentage(
+    nationalAdjustedUsd,
+    financingPercentage
+  );
+  const nationalFinalUsd = roundCommercialFinal(nationalAfterFinancingUsd);
   const financingIncrementUsd = roundMoney2(nationalFinalUsd - nationalAdjustedUsd);
 
   return {
@@ -136,12 +147,13 @@ export function computeWebNationalPriceBreakdown(
     nationalAdjustedUsd,
     financingPercentage,
     financingIncrementUsd,
+    nationalAfterFinancingUsd,
     nationalFinalUsd,
     internationalUsd: original,
   };
 }
 
-/** Precio nacional final publicado (alias sale_price_usd / price_nacional_usd). */
+/** Precio nacional definitivo (alias sale_price_usd / price_nacional_usd). */
 export function computeWebNationalFinalUsd(
   salePriceUsd: number,
   settings: WebNationalPriceSettings | null | undefined
