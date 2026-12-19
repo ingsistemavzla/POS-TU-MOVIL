@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useAuth } from '@/contexts/AuthContext';
+import { useInventoryAuthorization } from '@/contexts/InventoryAuthorizationContext';
 import { useStore } from '@/contexts/StoreContext';
 import { supabase } from '@/integrations/supabase/client';
 import { Button } from '@/components/ui/button';
@@ -61,6 +62,7 @@ export const ProductForm: React.FC<ProductFormProps> = ({
   onSuccess,
 }) => {
   const { userProfile } = useAuth();
+  const { requestInventoryAuthorization } = useInventoryAuthorization();
   // availableStores ya viene acotado por rol en StoreContext (manager/cashier = asignada; admin = todas activas).
   const { availableStores } = useStore();
   /** Tiendas que el usuario puede administrar — no filtrar por activeStoreId (vista "Todas"). */
@@ -243,6 +245,9 @@ export const ProductForm: React.FC<ProductFormProps> = ({
       return;
     }
 
+    const authorized = await requestInventoryAuthorization();
+    if (!authorized) return;
+
     setLoading(true);
 
     try {
@@ -305,6 +310,9 @@ export const ProductForm: React.FC<ProductFormProps> = ({
   };
 
   const handleConfirmCreate = async () => {
+    const authorized = await requestInventoryAuthorization();
+    if (!authorized) return;
+
     setShowConfirmModal(false);
     setLoading(true);
 

@@ -5,6 +5,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Routes, Route, Navigate, useNavigate } from "react-router-dom";
 import { AuthProvider, useAuth } from "@/contexts/AuthContext";
+import { InventoryAuthorizationProvider } from "@/contexts/InventoryAuthorizationContext";
 import { MaintenanceEnforcer } from "@/components/auth/MaintenanceEnforcer";
 import { MaintenanceLoginShell } from "@/components/auth/MaintenanceLoginShell";
 import { MaintenanceSessionWatchdog } from "@/components/auth/MaintenanceSessionWatchdog";
@@ -578,15 +579,17 @@ const App = () => (
     {/* Hard refresh en cada deploy → sin residuos de JS/funcionalidad antigua */}
     <DeployReloadWatchdog />
     <AuthProvider>
-      <AppDataShell>
-        <TooltipProvider>
-          <Toaster />
-          <Sonner />
-          <MaintenanceSessionWatchdog />
-          <CtrlF5SignOutShortcut />
-          <AppRouterShell />
-        </TooltipProvider>
-      </AppDataShell>
+      <InventoryAuthorizationProvider>
+        <AppDataShell>
+          <TooltipProvider>
+            <Toaster />
+            <Sonner />
+            <MaintenanceSessionWatchdog />
+            <CtrlF5SignOutShortcut />
+            <AppRouterShell />
+          </TooltipProvider>
+        </AppDataShell>
+      </InventoryAuthorizationProvider>
     </AuthProvider>
   </QueryClientProvider>
 );

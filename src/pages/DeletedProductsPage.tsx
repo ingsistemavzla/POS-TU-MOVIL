@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
+import { useInventoryAuthorization } from '@/contexts/InventoryAuthorizationContext';
 import { supabase } from '@/integrations/supabase/client';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -31,6 +32,7 @@ interface DeletedProduct {
 
 export const DeletedProductsPage: React.FC = () => {
   const { userProfile, loading: authLoading } = useAuth();
+  const { requestInventoryAuthorization } = useInventoryAuthorization();
   const navigate = useNavigate();
   const { toast } = useToast();
   const [products, setProducts] = useState<DeletedProduct[]>([]);
@@ -110,6 +112,9 @@ export const DeletedProductsPage: React.FC = () => {
       });
       return;
     }
+
+    const authorized = await requestInventoryAuthorization();
+    if (!authorized) return;
 
     setRestoringProduct(productId);
     

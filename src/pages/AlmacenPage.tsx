@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { useAuth } from '@/contexts/AuthContext';
+import { useInventoryAuthorization } from '@/contexts/InventoryAuthorizationContext';
 import { useStore } from '@/contexts/StoreContext';
 import { supabase } from '@/integrations/supabase/client';
 import { useDebounce } from '@/hooks/useDebounce';
@@ -120,6 +121,7 @@ interface StoreInventory {
 
 export const AlmacenPage: React.FC = () => {
   const { userProfile } = useAuth();
+  const { requestInventoryAuthorization } = useInventoryAuthorization();
   const { activeStoreId, availableStores, selectedStore } = useStore();
   const { toast } = useToast();
   const {
@@ -478,6 +480,9 @@ export const AlmacenPage: React.FC = () => {
     const newQty = Math.max(0, Math.floor(inventory.tempQty));
     const oldQty = inventory.qty;
 
+    const authorized = await requestInventoryAuthorization();
+    if (!authorized) return;
+
     try {
       const { error } = await (supabase as any).rpc('update_store_inventory', {
         p_product_id: productId,
@@ -570,6 +575,9 @@ export const AlmacenPage: React.FC = () => {
   const handleDeleteProduct = async () => {
     if (!deletingProduct) return;
 
+    const authorized = await requestInventoryAuthorization();
+    if (!authorized) return;
+
     try {
       const { data, error } = await (supabase as any).rpc('delete_product', {
         p_product_id: deletingProduct.id,
@@ -636,6 +644,9 @@ export const AlmacenPage: React.FC = () => {
     if (!confirmed) {
       return; // Usuario canceló
     }
+
+    const authorized = await requestInventoryAuthorization();
+    if (!authorized) return;
 
     // Prevenir múltiples clics - deshabilitar botón durante la transferencia
     if (transferring[productId]?.processing) {

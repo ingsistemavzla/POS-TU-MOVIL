@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useAuth } from '@/contexts/AuthContext';
+import { useInventoryAuthorization } from '@/contexts/InventoryAuthorizationContext';
 import { supabase } from '@/integrations/supabase/client';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -137,6 +138,7 @@ function hasWebImage(product: Pick<WebProduct, 'web_image_url'>): boolean {
 
 export const GestionWebPage: React.FC = () => {
   const { userProfile } = useAuth();
+  const { requestInventoryAuthorization } = useInventoryAuthorization();
   const { toast } = useToast();
   
   // Estados
@@ -738,6 +740,9 @@ export const GestionWebPage: React.FC = () => {
       return;
     }
 
+    const authorized = await requestInventoryAuthorization();
+    if (!authorized) return;
+
     setSavingPrice(true);
     
     try {
@@ -866,6 +871,9 @@ export const GestionWebPage: React.FC = () => {
     // Esto es crucial cuando queremos activar un producto que estaba oculto pero tiene imagen
     const imageUrlToSend = hasImage ? cleanImageUrl : null;
 
+    const authorized = await requestInventoryAuthorization();
+    if (!authorized) return;
+
     console.log('🔄 Cambiando visibilidad (FUNCIÓN UNIFICADA):', {
       productId: productId,
       hasImage: !!hasImage,
@@ -969,6 +977,9 @@ export const GestionWebPage: React.FC = () => {
     const finalVisible = editingProduct.temp_image_url?.trim() 
       ? editingProduct.temp_visible 
       : false;
+
+    const authorized = await requestInventoryAuthorization();
+    if (!authorized) return;
 
     setSaving(true);
 

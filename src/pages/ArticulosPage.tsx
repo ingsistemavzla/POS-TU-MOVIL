@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useDeferredValue } from 'react';
 import { useAuth } from '@/contexts/AuthContext';
+import { useInventoryAuthorization } from '@/contexts/InventoryAuthorizationContext';
 import { useStore } from '@/contexts/StoreContext';
 import { supabase } from '@/integrations/supabase/client';
 import { useDebounce } from '@/hooks/useDebounce';
@@ -101,6 +102,7 @@ interface StoreInventory {
 
 export const ArticulosPage: React.FC = () => {
   const { userProfile } = useAuth();
+  const { requestInventoryAuthorization } = useInventoryAuthorization();
   const { activeStoreId, availableStores, selectedStore } = useStore();
   const { toast } = useToast();
   const {
@@ -411,6 +413,9 @@ export const ArticulosPage: React.FC = () => {
     const storeName = invRow?.store_name || 'Sucursal';
     const productName = products.find((p) => p.id === productId)?.name || 'Producto';
 
+    const authorized = await requestInventoryAuthorization();
+    if (!authorized) return;
+
     setStockSaving(true);
     try {
       const { error } = await (supabase as any).rpc('update_store_inventory', {
@@ -500,6 +505,9 @@ export const ArticulosPage: React.FC = () => {
       return;
     }
 
+    const authorized = await requestInventoryAuthorization();
+    if (!authorized) return;
+
     try {
       const { error } = await (supabase as any).rpc('transfer_inventory', {
         p_product_id: productId,
@@ -544,6 +552,9 @@ export const ArticulosPage: React.FC = () => {
   // Eliminar producto - REUTILIZA LA MISMA FUNCIÓN DE AlmacenPage
   const handleDeleteProduct = async () => {
     if (!deletingProduct) return;
+
+    const authorized = await requestInventoryAuthorization();
+    if (!authorized) return;
 
     try {
       const { data, error } = await (supabase as any).rpc('delete_product', {
