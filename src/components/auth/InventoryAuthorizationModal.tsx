@@ -13,6 +13,28 @@ import {
   sanitizeInventoryAuthPinInput,
 } from '@/utils/inventoryAuthVerifier';
 
+/** Contrato del campo PIN: código numérico, nunca credencial de login. */
+export const INVENTORY_AUTH_PIN_FIELD = {
+  type: 'text' as const,
+  inputMode: 'numeric' as const,
+  autoComplete: 'one-time-code',
+  name: 'inventory-authorization-pin',
+  id: 'inventory-authorization-pin',
+  autoCorrect: 'off' as const,
+  autoCapitalize: 'off' as const,
+  spellCheck: false,
+  'data-lpignore': 'true',
+  'data-1p-ignore': 'true',
+  'data-bwignore': 'true',
+  'data-form-type': 'other',
+};
+
+export function inventoryAuthPinMaskStyle(visible: boolean): React.CSSProperties {
+  return {
+    WebkitTextSecurity: visible ? 'none' : 'disc',
+  } as React.CSSProperties;
+}
+
 type InventoryAuthorizationModalProps = {
   open: boolean;
   error: string | null;
@@ -32,26 +54,37 @@ export const InventoryAuthorizationModal: React.FC<InventoryAuthorizationModalPr
   const [visible, setVisible] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
+  const clearPin = () => {
+    setSecret('');
+    setVisible(false);
+  };
+
   useEffect(() => {
     if (!open) {
-      setSecret('');
-      setVisible(false);
+      clearPin();
       return;
     }
     const t = window.setTimeout(() => inputRef.current?.focus(), 50);
     return () => window.clearTimeout(t);
   }, [open]);
 
+  const handleCancel = () => {
+    clearPin();
+    onCancel();
+  };
+
   const submit = () => {
     if (busy) return;
-    onAuthorize(secret);
+    const pin = secret;
+    clearPin();
+    onAuthorize(pin);
   };
 
   return (
     <Dialog
       open={open}
       onOpenChange={(next) => {
-        if (!next) onCancel();
+        if (!next) handleCancel();
       }}
     >
       <DialogContent
@@ -59,7 +92,7 @@ export const InventoryAuthorizationModal: React.FC<InventoryAuthorizationModalPr
         className="!z-[101] max-w-sm"
         hideClose
         onPointerDownOutside={(e) => e.preventDefault()}
-        onEscapeKeyDown={() => onCancel()}
+        onEscapeKeyDown={handleCancel}
       >
         <DialogHeader className="items-center text-center sm:text-center">
           <div className="mx-auto mb-2 flex h-12 w-12 items-center justify-center rounded-full bg-accent-primary/20">
@@ -75,11 +108,9 @@ export const InventoryAuthorizationModal: React.FC<InventoryAuthorizationModalPr
         <div className="relative">
           <Input
             ref={inputRef}
-            type={visible ? 'text' : 'password'}
-            inputMode="numeric"
+            {...INVENTORY_AUTH_PIN_FIELD}
             pattern="[0-9]*"
             maxLength={INVENTORY_AUTH_PIN_LENGTH}
-            autoComplete="off"
             value={secret}
             disabled={busy}
             onChange={(e) => setSecret(sanitizeInventoryAuthPinInput(e.target.value))}
@@ -90,12 +121,14 @@ export const InventoryAuthorizationModal: React.FC<InventoryAuthorizationModalPr
               }
             }}
             className="glass-input pr-10 text-white"
+            style={inventoryAuthPinMaskStyle(visible)}
+            aria-label="PIN de autorización de 8 dígitos"
           />
           <button
             type="button"
             className="absolute right-2 top-1/2 -translate-y-1/2 text-white/70 hover:text-white"
             onClick={() => setVisible((v) => !v)}
-            aria-label={visible ? 'Ocultar contraseña' : 'Mostrar contraseña'}
+            aria-label={visible ? 'Ocultar PIN' : 'Mostrar PIN'}
           >
             {visible ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
           </button>
@@ -108,7 +141,7 @@ export const InventoryAuthorizationModal: React.FC<InventoryAuthorizationModalPr
         ) : null}
 
         <div className="flex justify-end gap-3 pt-1">
-          <Button type="button" variant="outline" onClick={onCancel} disabled={busy}>
+          <Button type="button" variant="outline" onClick={handleCancel} disabled={busy}>
             Cancelar
           </Button>
           <Button type="button" onClick={submit} disabled={busy}>
