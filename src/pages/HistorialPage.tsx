@@ -51,25 +51,24 @@ import { Label } from '@/components/ui/label';
 import { useToast } from '@/hooks/use-toast';
 import { format, parseISO } from 'date-fns';
 import { es } from 'date-fns/locale';
+import {
+  applyHistorialOperationFilters,
+  civilDateKeyFromCalendarDate,
+  consolidateHistorialMovements,
+  parseCivilDateKey,
+  shiftCivilDateKey,
+  totalsByHistorialCategory,
+  venezuelaDateKeyFromIso,
+  venezuelaDayBoundsUtc,
+  venezuelaRangeBoundsUtc,
+  type HistorialCategory,
+  type HistorialMovementRecord,
+  type HistorialOperation,
+  type HistorialTotals,
+  type HistorialTypeFilter,
+} from '@/utils/historialMovimientos';
 
-interface MovementRow {
-  id: string;
-  product_id: string;
-  product_name: string;
-  product_sku: string;
-  type: 'IN' | 'OUT' | 'ADJUST' | 'TRANSFER';
-  qty: number;
-  old_qty: number | null;
-  new_qty: number | null;
-  store_name: string;
-  store_from_id: string | null;
-  store_to_id: string | null;
-  store_from_name: string | null;
-  store_to_name: string | null;
-  user_name: string;
-  reason: string | null;
-  created_at: string;
-}
+type MovementRow = HistorialMovementRecord;
 
 interface StoreOption {
   id: string;
@@ -89,75 +88,85 @@ interface SnapshotRow {
   captured_at: string;
 }
 
-// Categorías principales para filtrado y colores (Ventas, Aumentos, Disminuciones, Transferencias)
-type MovementCategory = 'VENTAS' | 'AUMENTOS' | 'DISMINUCIONES' | 'TRANSFERENCIAS';
+type MovementCategory = HistorialCategory;
 
-// Ventas=verde, Disminución=rojo, Aumento=azul, Transferencias=amarillo
 const CATEGORY_COLORS: Record<MovementCategory, string> = {
   VENTAS: 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50',
   AUMENTOS: 'bg-blue-500/20 text-blue-300 border-blue-400/50',
   DISMINUCIONES: 'bg-red-500/20 text-red-300 border-red-400/50',
   TRANSFERENCIAS: 'bg-amber-500/20 text-amber-300 border-amber-400/50',
+  RESTITUCIONES: 'bg-violet-500/20 text-violet-300 border-violet-400/50',
+  OTROS: 'bg-slate-500/20 text-slate-300 border-slate-400/50',
 };
 
-const getMovementCategory = (m: MovementRow): MovementCategory => {
-  if (m.type === 'OUT') return 'VENTAS';
-  if (m.type === 'ADJUST' && m.qty > 0) return 'AUMENTOS';
-  if (m.type === 'ADJUST' && m.qty < 0) return 'DISMINUCIONES';
-  if (m.type === 'TRANSFER' || m.type === 'IN') return 'TRANSFERENCIAS';
-  return 'VENTAS'; // fallback
+const CATEGORY_LABELS: Record<MovementCategory, string> = {
+  VENTAS: 'Venta',
+  AUMENTOS: 'Aumento manual',
+  DISMINUCIONES: 'Disminución manual',
+  TRANSFERENCIAS: 'Transferencia',
+  RESTITUCIONES: 'Restitución',
+  OTROS: 'Pendiente',
 };
+
+const CATEGORY_TAB_VALUES = [
+  'ALL',
+  'VENTAS',
+  'AUMENTOS',
+  'DISMINUCIONES',
+  'TRANSFERENCIAS',
+  'RESTITUCIONES',
+  'OTROS',
+] as const;
 
 /** Solo timestamps para armar el listado de días (payload liviano). */
 const DATE_KEYS_SCAN_LIMIT = 3000;
-type MovementTypeFilter = 'ALL' | 'VENTAS' | 'AUMENTOS' | 'DISMINUCIONES' | 'TRANSFERENCIAS';
+type MovementTypeFilter = HistorialTypeFilter;
 
 const MOVEMENT_SELECT = `
-  id,
-  product_id,
-  type,
-  qty,
-  old_qty,
-  new_qty,
-  store_from_id,
-  store_to_id,
-  reason,
-  user_id,
-  created_at,
-  products!inner(name, sku),
-  stores_from:stores!inventory_movements_store_from_id_fkey(id, name),
-  stores_to:stores!inventory_movements_store_to_id_fkey(id, name),
-  users(name)
+          id,
+          company_id,
+          product_id,
+          type,
+          qty,
+          old_qty,
+          new_qty,
+          store_from_id,
+          store_to_id,
+          reason,
+          user_id,
+          sale_id,
+          created_at,
+          products!inner(name, sku),
+          stores_from:stores!inventory_movements_store_from_id_fkey(id, name),
+          stores_to:stores!inventory_movements_store_to_id_fkey(id, name),
+          users(name)
 `;
 
 function mapMovementRow(m: any): MovementRow {
-  const storeToName = m.stores_to?.name ?? null;
-  const storeFromName = m.stores_from?.name ?? null;
-  const storeName = storeToName || storeFromName || '—';
-  return {
-    id: m.id,
-    product_id: m.product_id,
-    product_name: m.products?.name ?? 'N/A',
-    product_sku: m.products?.sku ?? 'N/A',
-    type: m.type,
-    qty: m.qty,
-    old_qty: m.old_qty ?? null,
-    new_qty: m.new_qty ?? null,
-    store_name: storeName,
-    store_from_id: m.store_from_id ?? null,
-    store_to_id: m.store_to_id ?? null,
-    store_from_name: storeFromName,
-    store_to_name: storeToName,
-    user_name: m.users?.name ?? 'N/A',
-    reason: m.reason,
-    created_at: m.created_at,
-  };
-}
-
-function nextUtcDayKey(dateKey: string): string {
-  const d = new Date(`${dateKey}T00:00:00.000Z`);
-  d.setUTCDate(d.getUTCDate() + 1);
-  return d.toISOString().slice(0, 10);
+        const storeToName = m.stores_to?.name ?? null;
+        const storeFromName = m.stores_from?.name ?? null;
+        const storeName = storeToName || storeFromName || '—';
+        return {
+          id: m.id,
+          company_id: m.company_id ?? null,
+          product_id: m.product_id,
+          product_name: m.products?.name ?? 'N/A',
+          product_sku: m.products?.sku ?? 'N/A',
+          type: m.type,
+          qty: m.qty,
+          old_qty: m.old_qty ?? null,
+          new_qty: m.new_qty ?? null,
+          store_name: storeName,
+          store_from_id: m.store_from_id ?? null,
+          store_to_id: m.store_to_id ?? null,
+          store_from_name: storeFromName,
+          store_to_name: storeToName,
+          user_id: m.user_id ?? null,
+          user_name: m.users?.name ?? 'N/A',
+          reason: m.reason,
+          sale_id: m.sale_id ?? null,
+          created_at: m.created_at,
+        };
 }
 
 const MAX_RANGE_DAYS = 31;
@@ -166,11 +175,11 @@ const RANGE_FETCH_LIMIT = 3000;
 type DateFilterMode = 'day' | 'range';
 
 function dateKeyFromDate(d: Date): string {
-  return format(d, 'yyyy-MM-dd');
+  return civilDateKeyFromCalendarDate(d);
 }
 
 function parseDateKey(key: string): Date {
-  return parseISO(`${key}T12:00:00.000Z`);
+  return parseCivilDateKey(key);
 }
 
 function normalizeRangeKeys(from: string, to: string): { from: string; to: string } {
@@ -186,53 +195,26 @@ function dayCountInclusive(from: string, to: string): number {
 }
 
 function applyMovementFilters(
-  list: MovementRow[],
+  list: HistorialOperation[],
   movementTypeFilter: MovementTypeFilter,
   storeFilter: string,
   debouncedSearch: string
-): MovementRow[] {
-  let out = list;
-  if (movementTypeFilter !== 'ALL') {
-    out = out.filter((m) => getMovementCategory(m) === movementTypeFilter);
-  }
-  if (storeFilter !== 'all') {
-    out = out.filter(
-      (m) => m.store_from_id === storeFilter || m.store_to_id === storeFilter
-    );
-  }
-  if (debouncedSearch.trim()) {
-    const term = debouncedSearch.toLowerCase();
-    out = out.filter(
-      (m) =>
-        m.product_name.toLowerCase().includes(term) ||
-        m.product_sku.toLowerCase().includes(term) ||
-        (m.reason ?? '').toLowerCase().includes(term)
-    );
-  }
-  return out;
+): HistorialOperation[] {
+  return applyHistorialOperationFilters(list, movementTypeFilter, storeFilter, debouncedSearch);
 }
 
 function shiftDateKey(key: string, deltaDays: number): string {
-  const d = parseDateKey(key);
-  d.setUTCDate(d.getUTCDate() + deltaDays);
-  return dateKeyFromDate(d);
+  return shiftCivilDateKey(key, deltaDays);
 }
 
-function totalsByCategory(list: MovementRow[]): Record<MovementCategory, number> {
-  return list.reduce(
-    (acc, m) => {
-      const cat = getMovementCategory(m);
-      acc[cat] = (acc[cat] ?? 0) + m.qty;
-      return acc;
-    },
-    { VENTAS: 0, AUMENTOS: 0, DISMINUCIONES: 0, TRANSFERENCIAS: 0 } as Record<MovementCategory, number>
-  );
+function totalsByCategory(list: HistorialOperation[], storeFilter: string): HistorialTotals {
+  return totalsByHistorialCategory(list, storeFilter);
 }
 
 export const HistorialPage: React.FC = () => {
   const { userProfile } = useAuth();
   const { toast } = useToast();
-  const [movements, setMovements] = useState<MovementRow[]>([]);
+  const [movements, setMovements] = useState<HistorialOperation[]>([]);
   const [datesList, setDatesList] = useState<string[]>([]);
   const [snapshots, setSnapshots] = useState<SnapshotRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -275,7 +257,10 @@ export const HistorialPage: React.FC = () => {
 
       const set = new Set<string>();
       (data ?? []).forEach((row: { created_at: string }) => {
-        if (row.created_at) set.add(row.created_at.slice(0, 10));
+        if (row.created_at) {
+          const dayKey = venezuelaDateKeyFromIso(row.created_at);
+          if (dayKey) set.add(dayKey);
+        }
       });
       const list = Array.from(set).sort((a, b) => b.localeCompare(a));
       setDatesList(list);
@@ -311,19 +296,18 @@ export const HistorialPage: React.FC = () => {
     }
     setLoading(true);
     try {
-      const dayStart = `${dateKey}T00:00:00.000Z`;
-      const dayEnd = `${nextUtcDayKey(dateKey)}T00:00:00.000Z`;
+      const { startIso, endIso } = venezuelaDayBoundsUtc(dateKey);
 
       const { data, error } = await supabase
         .from('inventory_movements')
         .select(MOVEMENT_SELECT)
         .eq('company_id', userProfile.company_id)
-        .gte('created_at', dayStart)
-        .lt('created_at', dayEnd)
+        .gte('created_at', startIso)
+        .lt('created_at', endIso)
         .order('created_at', { ascending: false });
 
       if (error) throw error;
-      setMovements((data || []).map(mapMovementRow));
+      setMovements(consolidateHistorialMovements((data || []).map(mapMovementRow)));
     } catch (err: any) {
       console.error('Error fetching historial day:', err);
       toast({
@@ -348,20 +332,19 @@ export const HistorialPage: React.FC = () => {
     setRangeTruncated(false);
     try {
       const { from, to } = normalizeRangeKeys(fromKey, toKey);
-      const rangeStart = `${from}T00:00:00.000Z`;
-      const rangeEnd = `${nextUtcDayKey(to)}T00:00:00.000Z`;
+      const { startIso, endIso } = venezuelaRangeBoundsUtc(from, to);
 
       const { data, error } = await supabase
         .from('inventory_movements')
         .select(MOVEMENT_SELECT)
         .eq('company_id', userProfile.company_id)
-        .gte('created_at', rangeStart)
-        .lt('created_at', rangeEnd)
+        .gte('created_at', startIso)
+        .lt('created_at', endIso)
         .order('created_at', { ascending: false })
         .limit(RANGE_FETCH_LIMIT);
 
       if (error) throw error;
-      setMovements((data || []).map(mapMovementRow));
+      setMovements(consolidateHistorialMovements((data || []).map(mapMovementRow)));
       if ((data?.length ?? 0) >= RANGE_FETCH_LIMIT) {
         setRangeTruncated(true);
         toast({
@@ -519,16 +502,25 @@ export const HistorialPage: React.FC = () => {
   );
 
   const movementsGroupedByDay = useMemo(() => {
-    const map = new Map<string, MovementRow[]>();
-    for (const m of filteredMovements) {
-      const day = m.created_at.slice(0, 10);
+    const map = new Map<string, HistorialOperation[]>();
+    for (const op of filteredMovements) {
+      const day = venezuelaDateKeyFromIso(op.primary.created_at);
+      if (!day) continue;
       if (!map.has(day)) map.set(day, []);
-      map.get(day)!.push(m);
+      map.get(day)!.push(op);
     }
     return Array.from(map.entries()).sort(([a], [b]) => b.localeCompare(a));
   }, [filteredMovements]);
 
-  const dailyTotalsByCategory = useMemo(() => totalsByCategory(movements), [movements]);
+  const storeScopedMovements = useMemo(
+    () => applyHistorialOperationFilters(movements, 'ALL', storeFilter, ''),
+    [movements, storeFilter]
+  );
+
+  const dailyTotalsByCategory = useMemo(
+    () => totalsByCategory(storeScopedMovements, storeFilter),
+    [storeScopedMovements, storeFilter]
+  );
 
   const activeRange =
     rangeFromKey && rangeToKey ? normalizeRangeKeys(rangeFromKey, rangeToKey) : null;
@@ -538,7 +530,16 @@ export const HistorialPage: React.FC = () => {
 
   const formatFecha = (iso: string) => {
     try {
-      return format(parseISO(iso), 'dd/MM HH:mm', { locale: es });
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return '—';
+      return d.toLocaleString('es-VE', {
+        timeZone: 'America/Caracas',
+        day: '2-digit',
+        month: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      });
     } catch {
       return '—';
     }
@@ -546,31 +547,36 @@ export const HistorialPage: React.FC = () => {
 
   const formatFechaConSegundos = (iso: string) => {
     try {
-      return format(parseISO(iso), 'dd/MM/yyyy HH:mm:ss', { locale: es });
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return '—';
+      return d.toLocaleString('es-VE', {
+        timeZone: 'America/Caracas',
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      });
     } catch {
       return '—';
     }
   };
 
-  const getMovementIcon = (m: MovementRow) => {
-    const cat = getMovementCategory(m);
-    if (cat === 'VENTAS') return <Receipt className="w-4 h-4 text-emerald-400" />;
-    if (cat === 'AUMENTOS') return <ArrowDown className="w-4 h-4 text-blue-400" />;
-    if (cat === 'DISMINUCIONES') return <ArrowUp className="w-4 h-4 text-red-400" />;
+  const getMovementIcon = (op: HistorialOperation) => {
+    if (op.category === 'VENTAS') return <Receipt className="w-4 h-4 text-emerald-400" />;
+    if (op.category === 'AUMENTOS') return <ArrowDown className="w-4 h-4 text-blue-400" />;
+    if (op.category === 'DISMINUCIONES') return <ArrowUp className="w-4 h-4 text-red-400" />;
+    if (op.category === 'RESTITUCIONES') return <RefreshCw className="w-4 h-4 text-violet-400" />;
+    if (op.category === 'OTROS') return <Activity className="w-4 h-4 text-slate-300" />;
     return <ArrowRightLeft className="w-4 h-4 text-amber-400" />;
   };
 
-  const getMovementBadge = (m: MovementRow) => {
-    const cat = getMovementCategory(m);
-    const labels: Record<MovementCategory, string> = {
-      VENTAS: 'Venta',
-      AUMENTOS: 'Aumento',
-      DISMINUCIONES: 'Disminución',
-      TRANSFERENCIAS: 'Transferencia',
-    };
+  const getMovementBadge = (op: HistorialOperation) => {
     return (
-      <Badge variant="outline" className={CATEGORY_COLORS[cat] ?? 'bg-gray-500/20 text-gray-300'}>
-        {labels[cat]}
+      <Badge variant="outline" className={CATEGORY_COLORS[op.category] ?? 'bg-gray-500/20 text-gray-300'}>
+        {op.pendingClassification ? 'Pendiente' : CATEGORY_LABELS[op.category]}
       </Badge>
     );
   };
@@ -581,6 +587,30 @@ export const HistorialPage: React.FC = () => {
     }
     return m.store_name;
   };
+
+  const renderRecordDetails = (m: MovementRow, title: string) => (
+    <div className="space-y-2 text-sm">
+      <p className="text-xs uppercase tracking-wide text-muted-foreground">{title}</p>
+      <div className="flex items-center gap-2 flex-wrap">
+        <Store className="w-3 h-3 shrink-0 text-muted-foreground" />
+        <span className="text-white/90">{getStoreDisplay(m)}</span>
+      </div>
+      <div className="flex items-center gap-2 flex-wrap">
+        <User className="w-3 h-3 shrink-0 text-muted-foreground" />
+        <span className="text-white/90">{m.user_name}</span>
+      </div>
+      {m.reason && <p className="text-white/80">{m.reason}</p>}
+      {m.old_qty != null && m.new_qty != null && (
+        <p className="font-mono text-white/70">
+          Conciliación: {m.old_qty} → {m.new_qty}
+        </p>
+      )}
+      <p className="text-xs text-muted-foreground flex items-center gap-1">
+        <Clock className="w-3 h-3" />
+        {formatFechaConSegundos(m.created_at)}
+      </p>
+    </div>
+  );
 
   const formatCambio = (qty: number) => {
     if (qty > 0) return `+${qty}`;
@@ -629,7 +659,7 @@ export const HistorialPage: React.FC = () => {
     setSelectedDateKey(shiftDateKey(selectedDateKey, 1));
   };
 
-  const renderCategoryTotalsBadges = (totals: Record<MovementCategory, number>) => (
+  const renderCategoryTotalsBadges = (totals: HistorialTotals) => (
     <div className="flex flex-wrap gap-2">
       <Badge variant="outline" className={CATEGORY_COLORS.VENTAS + ' font-mono px-3 py-1'}>
         Ventas: {totals.VENTAS}
@@ -641,30 +671,37 @@ export const HistorialPage: React.FC = () => {
         Disminuciones: {totals.DISMINUCIONES}
       </Badge>
       <Badge variant="outline" className={CATEGORY_COLORS.TRANSFERENCIAS + ' font-mono px-3 py-1'}>
-        Transferencias: {totals.TRANSFERENCIAS >= 0 ? '+' : ''}{totals.TRANSFERENCIAS}
+        Transferencias: {totals.transferVolume} uds · neto {totals.transferNet >= 0 ? '+' : ''}{totals.transferNet}
+      </Badge>
+      <Badge variant="outline" className={CATEGORY_COLORS.RESTITUCIONES + ' font-mono px-3 py-1'}>
+        Restituciones: +{totals.RESTITUCIONES}
+      </Badge>
+      <Badge variant="outline" className={CATEGORY_COLORS.OTROS + ' font-mono px-3 py-1'}>
+        Otros: {totals.OTROS >= 0 ? '+' : ''}{totals.OTROS}
       </Badge>
     </div>
   );
 
-  const renderMovementRows = (items: MovementRow[]) =>
-    items.map((m) => {
-      const isExpanded = expandedMovementId === m.id;
+  const renderMovementRows = (items: HistorialOperation[]) =>
+    items.map((op) => {
+      const m = op.primary;
+      const isExpanded = expandedMovementId === op.id;
       return (
-        <React.Fragment key={m.id}>
+        <React.Fragment key={op.id}>
           <TableRow className={isExpanded ? 'bg-white/10' : ''}>
             <TableCell className="text-sm font-mono text-white/80">
               {formatFecha(m.created_at)}
             </TableCell>
             <TableCell>
               <div className="flex items-center gap-2">
-                {getMovementIcon(m)}
+                {getMovementIcon(op)}
                 <div>
                   <div className="font-medium text-white">{m.product_name}</div>
                   <div className="text-xs text-muted-foreground font-mono">{m.product_sku}</div>
                 </div>
               </div>
             </TableCell>
-            <TableCell className="text-center">{getMovementBadge(m)}</TableCell>
+            <TableCell className="text-center">{getMovementBadge(op)}</TableCell>
             <TableCell
               className={`text-right font-semibold ${
                 m.qty >= 0 ? 'text-emerald-300' : 'text-red-300'
@@ -676,7 +713,7 @@ export const HistorialPage: React.FC = () => {
               <Button
                 size="sm"
                 variant="outline"
-                onClick={() => setExpandedMovementId(isExpanded ? null : m.id)}
+                onClick={() => setExpandedMovementId(isExpanded ? null : op.id)}
                 className="text-xs border-white/30 hover:bg-white/10"
               >
                 {isExpanded ? (
@@ -700,21 +737,13 @@ export const HistorialPage: React.FC = () => {
                   <Package className="w-4 h-4 text-blue-400" />
                   <h4 className="font-semibold text-sm text-white">Detalles de la transacción</h4>
                 </div>
-                <div className="space-y-2 text-sm">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <Store className="w-3 h-3 shrink-0 text-muted-foreground" />
-                    <span className="text-white/90">{getStoreDisplay(m)}</span>
-                  </div>
-                  {m.reason && <p className="text-white/80">{m.reason}</p>}
-                  {m.old_qty != null && m.new_qty != null && (
-                    <p className="font-mono text-white/70">
-                      Conciliación: {m.old_qty} → {m.new_qty}
-                    </p>
-                  )}
-                  <p className="text-xs text-muted-foreground flex items-center gap-1">
-                    <Clock className="w-3 h-3" />
-                    {formatFechaConSegundos(m.created_at)}
-                  </p>
+                <div className="space-y-4">
+                  {renderRecordDetails(m, 'Registro operativo')}
+                  {op.auditRecords.map((audit) => (
+                    <div key={audit.id} className="pt-3 border-t border-white/10">
+                      {renderRecordDetails(audit, 'Auditoría automática consolidada')}
+                    </div>
+                  ))}
                 </div>
               </TableCell>
             </TableRow>
@@ -723,7 +752,7 @@ export const HistorialPage: React.FC = () => {
       );
     });
 
-  const renderMovementsTable = (items: MovementRow[], emptyMessage: string) => {
+  const renderMovementsTable = (items: HistorialOperation[], emptyMessage: string) => {
     if (items.length === 0) {
       return <p className="text-center text-muted-foreground py-12">{emptyMessage}</p>;
     }
@@ -850,11 +879,11 @@ export const HistorialPage: React.FC = () => {
                       </Select>
                       <Popover open={showDayCalendar} onOpenChange={setShowDayCalendar}>
                         <PopoverTrigger asChild>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            className="glass-panel-dense"
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="glass-panel-dense"
                           >
                             <CalendarIcon className="w-4 h-4 mr-2" />
                             Calendario
@@ -881,26 +910,26 @@ export const HistorialPage: React.FC = () => {
                         className="glass-panel-dense"
                         disabled={!selectedDateKey}
                         onClick={goToOlderDay}
-                      >
-                        ← Día anterior
-                      </Button>
-                      <span className="text-sm font-medium text-white min-w-[120px] text-center">
+                  >
+                    ← Día anterior
+                  </Button>
+                  <span className="text-sm font-medium text-white min-w-[120px] text-center">
                         {selectedDateKey ? formatDateOnly(`${selectedDateKey}T12:00:00`) : '—'}
-                      </span>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="glass-panel-dense"
+                  </span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="glass-panel-dense"
                         disabled={!selectedDateKey}
                         onClick={goToNewerDay}
-                      >
-                        Día siguiente →
-                      </Button>
+                  >
+                    Día siguiente →
+                  </Button>
                       {selectedDateIndex >= 0 && (
-                        <span className="text-xs text-muted-foreground">
+                  <span className="text-xs text-muted-foreground">
                           {selectedDateIndex + 1} / {datesList.length} con actividad
-                        </span>
+                  </span>
                       )}
                     </>
                   ) : (
@@ -921,7 +950,7 @@ export const HistorialPage: React.FC = () => {
                                 placeholder="yyyy-mm-dd"
                               />
                               <CalendarIcon className="absolute right-2 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground pointer-events-none" />
-                            </div>
+                </div>
                           </PopoverTrigger>
                           <PopoverContent className="w-auto p-0" align="start">
                             <Calendar
@@ -987,8 +1016,8 @@ export const HistorialPage: React.FC = () => {
                         </span>
                       )}
                     </>
-                  )}
-                </div>
+              )}
+            </div>
                 <p className="text-xs text-muted-foreground">
                   {dateFilterMode === 'day'
                     ? 'Carga solo el día seleccionado en servidor (rápido). Puedes elegir cualquier fecha en calendario.'
@@ -1044,8 +1073,20 @@ export const HistorialPage: React.FC = () => {
                 >
                   Transferencias
                 </TabsTrigger>
+                <TabsTrigger
+                  value="RESTITUCIONES"
+                  className="text-xs font-medium text-violet-300 data-[state=active]:bg-violet-500 data-[state=active]:text-white border border-violet-400/50"
+                >
+                  Restituciones
+                </TabsTrigger>
+                <TabsTrigger
+                  value="OTROS"
+                  className="text-xs font-medium text-slate-300 data-[state=active]:bg-slate-500 data-[state=active]:text-white border border-slate-400/50"
+                >
+                  Otros
+                </TabsTrigger>
               </TabsList>
-              {(['ALL', 'VENTAS', 'AUMENTOS', 'DISMINUCIONES', 'TRANSFERENCIAS'] as const).map((tabValue) => (
+              {CATEGORY_TAB_VALUES.map((tabValue) => (
                 <TabsContent key={tabValue} value={tabValue} className="mt-4">
                   <Card className="glass-panel-dense">
                     <CardContent className="p-0">
@@ -1076,9 +1117,11 @@ export const HistorialPage: React.FC = () => {
                         ) : (
                           <div className="divide-y divide-white/10">
                             {movementsGroupedByDay.map(([dayKey, dayItems]) => {
-                              const dayRaw = movements.filter((m) => m.created_at.slice(0, 10) === dayKey);
-                              const dayTotals = totalsByCategory(dayRaw);
-                              return (
+                              const dayRaw = storeScopedMovements.filter(
+                                (op) => venezuelaDateKeyFromIso(op.primary.created_at) === dayKey
+                              );
+                              const dayTotals = totalsByCategory(dayRaw, storeFilter);
+                                return (
                                 <div key={dayKey} className="py-4 px-2 space-y-3">
                                   <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
                                     <h3 className="text-sm font-semibold text-white flex items-center gap-2">
@@ -1090,15 +1133,15 @@ export const HistorialPage: React.FC = () => {
                                     </h3>
                                     <div className="flex flex-wrap gap-1 scale-90 origin-left sm:origin-right">
                                       {renderCategoryTotalsBadges(dayTotals)}
-                                    </div>
-                                  </div>
+                                          </div>
+                                        </div>
                                   {renderMovementsTable(
                                     dayItems,
                                     `Sin movimientos${tabValue !== 'ALL' ? ` de ${tabValue}` : ''} este día.`
                                   )}
-                                </div>
-                              );
-                            })}
+                                          </div>
+                                );
+                              })}
                           </div>
                         )}
                       </div>
