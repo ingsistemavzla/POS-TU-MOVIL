@@ -1,6 +1,13 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/integrations/supabase/client';
+import {
+  SALES_HISTORY_DEFAULT_PAGE_SIZE,
+  SALES_HISTORY_SEARCH_PAGE_SIZE,
+  salesHistoryUsesCompactSearchPage,
+  type SalesHistoryFinancing,
+  type SalesHistoryPaymentFilter,
+} from '@/utils/salesHistorySearch';
 
 export interface SaleItem {
   id: string;
@@ -82,6 +89,8 @@ export interface SalesFilters {
   searchTerm?: string;
   kreceOnly?: boolean;
   invoiceNumber?: string;
+  financing?: SalesHistoryFinancing;
+  paymentMethod?: SalesHistoryPaymentFilter;
 }
 
 export interface SalesResponse {
@@ -127,7 +136,9 @@ export function useSalesData(): UseSalesDataReturn {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSizeState] = useState(20);
+  const [pageSize, setPageSizeState] = useState(SALES_HISTORY_DEFAULT_PAGE_SIZE);
+  const pageSizeBeforeSearchRef = useRef(SALES_HISTORY_DEFAULT_PAGE_SIZE);
+  const requestIdRef = useRef(0);
 
   const setPageSize = useCallback((size: number) => {
     setPageSizeState(Math.min(20, Math.max(10, size)));
@@ -144,6 +155,9 @@ export function useSalesData(): UseSalesDataReturn {
     }
 
     const isInitialLoad = dataRef.current === null;
+    const requestId = ++requestIdRef.current;
+    const compactSearchPage = salesHistoryUsesCompactSearchPage(filters.searchTerm);
+    const effectivePageSize = compactSearchPage ? SALES_HISTORY_SEARCH_PAGE_SIZE : pageSize;
 
     try {
       if (isInitialLoad) {
@@ -151,9 +165,9 @@ export function useSalesData(): UseSalesDataReturn {
       }
       setError(null);
 
-      console.log('🔄 [RPC] Fetching sales data with get_sales_history_v2:', filters, 'page:', page, 'pageSize:', pageSize);
+      console.log('🔄 [RPC] Fetching sales data:', filters, 'page:', page, 'pageSize:', effectivePageSize);
 
-      const offset = (page - 1) * pageSize;
+      const offset = (page - 1) * effectivePageSize;
 
       const rpcParams = {
         p_company_id: null,
@@ -163,14 +177,25 @@ export function useSalesData(): UseSalesDataReturn {
         p_category: filters.category || null,
       };
 
+      const searchParams = {
+        ...rpcParams,
+        p_search: filters.searchTerm?.trim() || null,
+        p_financing: filters.financing || null,
+        p_payment_method: filters.paymentMethod || null,
+      };
+
       const [metadataResult, salesResult] = await Promise.all([
-        (supabase as any).rpc('get_sales_metadata_v2', rpcParams),
-        (supabase as any).rpc('get_sales_history_v2', {
-          ...rpcParams,
-          p_limit: pageSize,
+        (supabase as any).rpc('get_sales_metadata_v3', searchParams),
+        (supabase as any).rpc('get_sales_history_v3', {
+          ...searchParams,
+          p_limit: effectivePageSize,
           p_offset: offset,
         }),
       ]);
+
+      if (requestId !== requestIdRef.current) {
+        return;
+      }
 
       let metadata: any = metadataResult.data;
       const metadataError = metadataResult.error;
@@ -194,11 +219,11 @@ export function useSalesData(): UseSalesDataReturn {
       const { data: rpcData, error: rpcError } = salesResult;
 
       if (rpcError) {
-        console.error('❌ [RPC] Error en get_sales_history_v2:', rpcError);
+        console.error('❌ [RPC] Error en historial de ventas:', rpcError);
         throw new Error(rpcError.message || 'Error al obtener historial de ventas');
       }
 
-      // ✅ CORRECCIÓN: La RPC get_sales_history_v2 retorna SETOF JSONB (array directo de ventas)
+      // La RPC get_sales_history_v3 retorna SETOF JSONB (array directo de ventas)
       // NO retorna { metadata, data }, retorna directamente un array de objetos JSONB
       if (!rpcData) {
         console.log('📊 [RPC] No hay datos retornados');
@@ -294,8 +319,8 @@ export function useSalesData(): UseSalesDataReturn {
         });
       } else {
         // ⚠️ FALLBACK TEMPORAL: Calcular desde página actual (datos pueden ser incorrectos)
-        // Esto solo se usa si la RPC get_sales_metadata_v2 no existe aún
-        console.error('❌ [FALLBACK] ⚠️ IMPORTANTE: La RPC get_sales_metadata_v2 NO existe en la base de datos.');
+        // Esto solo se usa si la RPC get_sales_metadata_v3 no existe aún
+        console.error('❌ [FALLBACK] ⚠️ IMPORTANTE: La RPC get_sales_metadata_v3 NO existe en la base de datos.');
         console.error('❌ [FALLBACK] ⚠️ Los totales mostrados son INCORRECTOS (solo página actual).');
         console.error('❌ [FALLBACK] ⚠️ ACCIÓN REQUERIDA: Ejecuta el script SQL en Supabase:');
         console.error('❌ [FALLBACK] ⚠️ Archivo: sql/12_crear_rpc_metadatos_ventas.sql');
@@ -347,7 +372,7 @@ export function useSalesData(): UseSalesDataReturn {
         categoryStats.technical_service.amount_bs = categoryStats.technical_service.amount_usd * 41.73;
       }
 
-      const totalPages = Math.ceil(totalCount / pageSize);
+      const totalPages = Math.ceil(totalCount / effectivePageSize);
 
       console.log(
         `📊 [RPC] Ventas obtenidas (página): ${rawSales.length}, totalCount: ${totalCount}, totalAmountUsd: ${serverTotalAmountUsd}, categoryStats:`,
@@ -443,6 +468,9 @@ export function useSalesData(): UseSalesDataReturn {
       setData(response);
 
     } catch (err) {
+      if (requestId !== requestIdRef.current) {
+        return;
+      }
       console.error('❌ [RPC] Error fetching sales data:', err);
       console.error('❌ [RPC] Error details:', {
         message: err instanceof Error ? err.message : String(err),
@@ -456,7 +484,9 @@ export function useSalesData(): UseSalesDataReturn {
           : 'Error al cargar las ventas';
       setError(errorMessage);
     } finally {
-      setLoading(false);
+      if (requestId === requestIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [userProfile?.company_id, filters, page, pageSize]);
 
@@ -473,14 +503,24 @@ export function useSalesData(): UseSalesDataReturn {
           (updated as any)[filterKey] = newFilters[filterKey];
         }
       });
+
+      const wasSearching = salesHistoryUsesCompactSearchPage(prev.searchTerm);
+      const willSearch = salesHistoryUsesCompactSearchPage(updated.searchTerm);
+      if (!wasSearching && willSearch) {
+        pageSizeBeforeSearchRef.current = pageSize;
+        setPageSizeState(SALES_HISTORY_SEARCH_PAGE_SIZE);
+      } else if (wasSearching && !willSearch) {
+        setPageSizeState(pageSizeBeforeSearchRef.current || SALES_HISTORY_DEFAULT_PAGE_SIZE);
+      }
       
       return updated;
     });
     setPage(1); // Reset to first page when filters change
-  }, []);
+  }, [pageSize]);
 
   const clearFilters = useCallback(() => {
     setFiltersState({});
+    setPageSizeState(pageSizeBeforeSearchRef.current || SALES_HISTORY_DEFAULT_PAGE_SIZE);
     setPage(1);
   }, []);
 

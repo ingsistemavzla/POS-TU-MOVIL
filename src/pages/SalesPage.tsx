@@ -86,6 +86,18 @@ import {
 } from "@/components/ui/dialog";
 import { GenerateReportModal } from "@/components/reports/GenerateReportModal";
 import { formatVenezuelaDateTime } from "@/utils/venezuelaTime";
+import {
+  caracasInclusiveDayEndIso,
+  caracasInclusiveDayStartIso,
+  caracasTodayCalendarDate,
+  SALES_HISTORY_SEARCH_DEBOUNCE_MS,
+  shiftCaracasCalendarDate,
+  type SalesHistoryFinancing,
+  type SalesHistoryPaymentFilter,
+} from "@/utils/salesHistorySearch";
+import {
+  civilDateKeyFromCalendarDate,
+} from "@/utils/historialMovimientos";
 
 export default function SalesPage() {
   const { toast } = useToast();
@@ -120,6 +132,9 @@ export default function SalesPage() {
   saleToDeleteRef.current = saleToDelete;
   
   // Estados para filtros rápidos
+  const [searchInput, setSearchInput] = useState('');
+  const [financingFilter, setFinancingFilter] = useState<string>('all');
+  const [paymentMethodFilter, setPaymentMethodFilter] = useState<string>('all');
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string>('all');
   const [dateRangePreset, setDateRangePreset] = useState<string>('custom');
   const [dateRangeStart, setDateRangeStart] = useState<Date | null>(null);
@@ -1292,55 +1307,40 @@ export default function SalesPage() {
       return;
     }
 
-    const today = new Date();
-    today.setHours(23, 59, 59, 999); // Final del día de hoy
-    const startDate = new Date();
-    startDate.setHours(0, 0, 0, 0); // Inicio del día
+    const today = caracasTodayCalendarDate();
 
     switch (dateRangePreset) {
       case 'today': {
-        // Hoy
-        setDateRangeStart(new Date(startDate));
-        setDateRangeEnd(new Date(today));
+        setDateRangeStart(today);
+        setDateRangeEnd(today);
         break;
       }
       case 'yesterday': {
-        // Ayer completo
-        const yStart = new Date(startDate);
-        yStart.setDate(yStart.getDate() - 1);
-        const yEnd = new Date(today);
-        yEnd.setDate(yEnd.getDate() - 1);
-        setDateRangeStart(yStart);
-        setDateRangeEnd(yEnd);
+        const yesterday = shiftCaracasCalendarDate(today, -1);
+        setDateRangeStart(yesterday);
+        setDateRangeEnd(yesterday);
         break;
       }
       case '2days': {
-        // Últimos 2 días (incluyendo hoy)
-        startDate.setDate(startDate.getDate() - 1);
-        setDateRangeStart(new Date(startDate));
-        setDateRangeEnd(new Date(today));
+        setDateRangeStart(shiftCaracasCalendarDate(today, -1));
+        setDateRangeEnd(today);
         break;
       }
       case '7days': {
-        // Última semana (7 días incluyendo hoy)
-        startDate.setDate(startDate.getDate() - 6);
-        setDateRangeStart(new Date(startDate));
-        setDateRangeEnd(new Date(today));
+        setDateRangeStart(shiftCaracasCalendarDate(today, -6));
+        setDateRangeEnd(today);
         break;
       }
       case '15days': {
-        // Últimos 15 días (incluyendo hoy)
-        startDate.setDate(startDate.getDate() - 14);
-        setDateRangeStart(new Date(startDate));
-        setDateRangeEnd(new Date(today));
+        setDateRangeStart(shiftCaracasCalendarDate(today, -14));
+        setDateRangeEnd(today);
         break;
       }
       case 'month': {
-        // Mes actual: desde el primer día del mes hasta hoy
-        const monthStart = new Date(today.getFullYear(), today.getMonth(), 1);
-        monthStart.setHours(0, 0, 0, 0);
+        const todayKey = civilDateKeyFromCalendarDate(today);
+        const monthStart = new Date(`${todayKey.slice(0, 8)}01T12:00:00.000-04:00`);
         setDateRangeStart(monthStart);
-        setDateRangeEnd(new Date(today));
+        setDateRangeEnd(today);
         break;
       }
       default:
@@ -1368,28 +1368,42 @@ export default function SalesPage() {
     }
 
     if (dateRangeStart) {
-      // Incluir hora 00:00:00 para inicio del día
-      const startDate = new Date(dateRangeStart);
-      startDate.setHours(0, 0, 0, 0);
-      newFilters.dateFrom = startDate.toISOString();
+      newFilters.dateFrom = caracasInclusiveDayStartIso(dateRangeStart);
     } else {
-      // Si se limpia, eliminar el filtro de dateFrom
       newFilters.dateFrom = undefined;
     }
 
     if (dateRangeEnd) {
-      // Incluir hora 23:59:59 para final del día
-      const endDate = new Date(dateRangeEnd);
-      endDate.setHours(23, 59, 59, 999);
-      newFilters.dateTo = endDate.toISOString();
+      newFilters.dateTo = caracasInclusiveDayEndIso(dateRangeEnd);
     } else {
-      // Si se limpia, eliminar el filtro de dateTo
       newFilters.dateTo = undefined;
+    }
+
+    if (financingFilter && financingFilter !== 'all') {
+      newFilters.financing = financingFilter as SalesHistoryFinancing;
+    } else {
+      newFilters.financing = undefined;
+    }
+
+    if (paymentMethodFilter && paymentMethodFilter !== 'all') {
+      newFilters.paymentMethod = paymentMethodFilter as SalesHistoryPaymentFilter;
+    } else {
+      newFilters.paymentMethod = undefined;
     }
 
     // Actualizar solo estos filtros específicos, manteniendo otros filtros del panel avanzado
     setFilters(newFilters);
-  }, [selectedStoreId, selectedCategoryFilter, dateRangeStart, dateRangeEnd, setFilters]);
+  }, [selectedStoreId, selectedCategoryFilter, dateRangeStart, dateRangeEnd, financingFilter, paymentMethodFilter, setFilters]);
+
+  useEffect(() => {
+    const handle = window.setTimeout(() => {
+      const nextSearch = searchInput.trim() || undefined;
+      if ((filters.searchTerm || undefined) === nextSearch) return;
+      setFilters({ searchTerm: nextSearch });
+    }, SALES_HISTORY_SEARCH_DEBOUNCE_MS);
+
+    return () => window.clearTimeout(handle);
+  }, [searchInput, filters.searchTerm, setFilters]);
 
   // Actualizar lista: Ctrl+R / Cmd+R (sin Shift) / F5 solo.
   // Ctrl+Shift+R y Ctrl+F5 son logout global (CtrlF5SignOutShortcut).
@@ -1501,9 +1515,12 @@ export default function SalesPage() {
                       const hasStoreFilter = (filters.storeId && filters.storeId !== 'all') || (selectedStoreId && selectedStoreId !== 'all');
                       const hasCategoryFilter = filters.category && filters.category !== 'all';
                       const hasDateFilter = filters.dateFrom || filters.dateTo;
+                      const hasSearchFilter = Boolean(filters.searchTerm);
+                      const hasFinancingFilter = Boolean(filters.financing);
+                      const hasPaymentFilter = Boolean(filters.paymentMethod);
                       
                       // Solo mostrar mensaje si HAY filtros realmente aplicados
-                      return hasStoreFilter || hasCategoryFilter || hasDateFilter;
+                      return hasStoreFilter || hasCategoryFilter || hasDateFilter || hasSearchFilter || hasFinancingFilter || hasPaymentFilter;
                     })() && (
                       <span className="ml-2 text-green-400 text-xs font-medium">
                         Filtros Aplicados - Solo muestra ventas solicitadas
@@ -1532,8 +1549,56 @@ export default function SalesPage() {
 
             <StoreFilterBar pageTitle="Historial de Ventas" />
 
-            {/* Filtros rápidos: categoría, rango y fechas */}
+            {/* Filtros rápidos: búsqueda, categoría, modalidad, método, rango y fechas */}
             <div className="flex flex-wrap items-center gap-3 pt-2 border-t">
+              <div className="flex items-center space-x-2">
+                <Label htmlFor="salesHistorySearch" className="text-sm whitespace-nowrap">Buscar:</Label>
+                <div className="relative">
+                  <Search className="absolute left-2 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    id="salesHistorySearch"
+                    value={searchInput}
+                    onChange={(e) => setSearchInput(e.target.value)}
+                    placeholder="Buscar factura, cliente, teléfono, producto o SKU"
+                    className="w-[280px] pl-8"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center space-x-2">
+                <Label htmlFor="financingFilter" className="text-sm whitespace-nowrap">Modalidad:</Label>
+                <Select value={financingFilter} onValueChange={setFinancingFilter}>
+                  <SelectTrigger className="w-[150px]">
+                    <SelectValue placeholder="Todas" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">Todas</SelectItem>
+                    <SelectItem value="contado">Contado</SelectItem>
+                    <SelectItem value="krece">Krece</SelectItem>
+                    <SelectItem value="cashea">Cashea</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="flex items-center space-x-2">
+                <Label htmlFor="paymentMethodFilter" className="text-sm whitespace-nowrap">Método:</Label>
+                <Select value={paymentMethodFilter} onValueChange={setPaymentMethodFilter}>
+                  <SelectTrigger className="w-[170px]">
+                    <SelectValue placeholder="Todos" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">Todos</SelectItem>
+                    <SelectItem value="cash_usd">Efectivo USD</SelectItem>
+                    <SelectItem value="zelle">Zelle</SelectItem>
+                    <SelectItem value="binance">Binance</SelectItem>
+                    <SelectItem value="cash_bs">Efectivo Bs</SelectItem>
+                    <SelectItem value="pago_movil">Pago Móvil</SelectItem>
+                    <SelectItem value="pos">Punto de Venta</SelectItem>
+                    <SelectItem value="mixed">Mixto</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
               {/* Filtro por Categoría */}
               <div className="flex items-center space-x-2">
                 <Label htmlFor="categoryFilter" className="text-sm whitespace-nowrap">Categoría:</Label>
@@ -1678,8 +1743,11 @@ export default function SalesPage() {
                 const hasStoreFilter = (filters.storeId && filters.storeId !== 'all') || (selectedStoreId && selectedStoreId !== 'all');
                 const hasCategoryFilter = filters.category && filters.category !== 'all';
                 const hasDateFilter = filters.dateFrom || filters.dateTo;
+                const hasSearchFilter = Boolean(searchInput.trim() || filters.searchTerm);
+                const hasFinancingFilter = financingFilter !== 'all';
+                const hasPaymentFilter = paymentMethodFilter !== 'all';
                 
-                return hasStoreFilter || hasCategoryFilter || hasDateFilter;
+                return hasStoreFilter || hasCategoryFilter || hasDateFilter || hasSearchFilter || hasFinancingFilter || hasPaymentFilter;
               })() && (
                 <Button
                   variant="outline"
@@ -1687,6 +1755,9 @@ export default function SalesPage() {
                   onClick={() => {
                     setSelectedStoreId('all');
                     setSelectedCategoryFilter('all');
+                    setFinancingFilter('all');
+                    setPaymentMethodFilter('all');
+                    setSearchInput('');
                     setDateRangePreset('custom');
                     setDateRangeStart(null);
                     setDateRangeEnd(null);
