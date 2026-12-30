@@ -72,6 +72,22 @@ import {
   snapToNearestFive,
   switchFinancingInitialMode,
 } from "@/utils/financingInitialInput";
+import {
+  PENDING_SALE_NOTICE,
+  UNCONFIRMED_LOCAL_SALE_NOTICE,
+  clearPendingCartLock,
+  decidePendingCartRestore,
+  isNetworkError,
+  listVisiblePendingSales,
+  loadOfflineSales,
+  persistPendingCartLock,
+  readPendingCartLock,
+  shouldReleaseLockedCartAfterSync,
+  storeOfflineSale,
+  syncPendingSalesQueue,
+  type PendingSaleRecord,
+  type VisiblePendingSale,
+} from "@/utils/posPendingSales";
 // import { CashRegisterWidget } from "@/components/cash-register/CashRegisterWidget";
 
 interface CartItem {
@@ -116,8 +132,6 @@ interface PaymentMethod {
   customText?: string;
 }
 
-const OFFLINE_SALES_KEY = 'tm_pos_pending_sales';
-
 const getDayBoundaries = (date = new Date()) => {
   const start = new Date(date);
   start.setHours(0, 0, 0, 0);
@@ -125,57 +139,6 @@ const getDayBoundaries = (date = new Date()) => {
   end.setHours(23, 59, 59, 999);
   return { start, end };
 };
-
-const loadOfflineSales = (): any[] => {
-  if (typeof window === 'undefined') return [];
-  try {
-    const raw = window.localStorage.getItem(OFFLINE_SALES_KEY);
-    return raw ? JSON.parse(raw) : [];
-  } catch (error) {
-    console.warn('No se pudieron cargar ventas pendientes:', error);
-    return [];
-  }
-};
-
-const persistOfflineSales = (sales: any[]) => {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(OFFLINE_SALES_KEY, JSON.stringify(sales));
-  } catch (error) {
-    console.warn('No se pudieron guardar las ventas pendientes:', error);
-  }
-};
-
-const storeOfflineSale = (salePayload: any) => {
-  if (typeof window === 'undefined') return null;
-  try {
-    const current = loadOfflineSales();
-    current.push(salePayload);
-    persistOfflineSales(current);
-    return current;
-  } catch (error) {
-    console.warn('No se pudo almacenar la venta pendiente localmente:', error);
-    return null;
-  }
-};
-const isNetworkError = (error: any): boolean => {
-  if (!error) return false;
-  const message = (
-    error.message ||
-    error.error_description ||
-    error.statusText ||
-    ''
-  )
-    .toString()
-    .toLowerCase();
-  return (
-    message.includes('fetch') ||
-    message.includes('network') ||
-    message.includes('offline') ||
-    message.includes('timeout')
-  );
-};
-
 
 export default function POS() {
   const { userProfile } = useAuth();
@@ -262,8 +225,15 @@ export default function POS() {
   // 🔥 VALIDACIÓN: Verificar que hay una tienda válida seleccionada
   const hasValidStore = resolvedStoreId !== null && resolvedStoreId !== 'all';
   // Estado para ventas offline pendientes de sincronización
-  const pendingOfflineSalesRef = useRef<any[]>([]);
+  const pendingOfflineSalesRef = useRef<PendingSaleRecord[]>([]);
   const syncingOfflineSalesRef = useRef(false);
+  const pendingCartLockedRef = useRef(false);
+  const unconfirmedSessionLockRef = useRef(false);
+  const [pendingCartLocked, setPendingCartLocked] = useState(false);
+  const [lockedPendingSaleId, setLockedPendingSaleId] = useState<string | null>(null);
+  const [visiblePendingSales, setVisiblePendingSales] = useState<VisiblePendingSale[]>([]);
+  const [pendingSaleNotice, setPendingSaleNotice] = useState<string | null>(null);
+  const [pendingSyncFailed, setPendingSyncFailed] = useState(false);
   const prevStoreIdRef = useRef<string | null>(null); // Para detectar cambios de tienda (solo Admin)
 
   // 🔥 RESTAURACIÓN: Inicializar selectedStoreId automáticamente para cashiers/managers
@@ -279,14 +249,79 @@ export default function POS() {
     }
   }, [isRestrictedToStore, userProfile, availableStores, selectedStoreId, setSelectedStore, setSelectedStoreId]);
 
-  useEffect(() => {
-    pendingOfflineSalesRef.current = loadOfflineSales();
-    if (pendingOfflineSalesRef.current.length > 0) {
-      console.warn(
-        `POS: hay ${pendingOfflineSalesRef.current.length} ventas pendientes por sincronizar.`
-      );
+  const refreshVisiblePendingSales = useCallback(() => {
+    const queue = loadOfflineSales();
+    pendingOfflineSalesRef.current = queue;
+    const visible = listVisiblePendingSales(queue, {
+      companyId: userProfile?.company_id ?? null,
+      storeId: resolvedStoreId,
+      cashierId: userProfile?.id ?? null,
+    });
+    setVisiblePendingSales(visible);
+    if (unconfirmedSessionLockRef.current) {
+      setPendingSaleNotice(UNCONFIRMED_LOCAL_SALE_NOTICE);
+    } else if (visible.length > 0) {
+      setPendingSaleNotice(PENDING_SALE_NOTICE);
+    } else if (!pendingCartLockedRef.current) {
+      setPendingSaleNotice(null);
+      setPendingSyncFailed(false);
     }
+    return queue;
+  }, [resolvedStoreId, userProfile?.company_id, userProfile?.id]);
+
+  const unlockPendingCartUi = useCallback(() => {
+    pendingCartLockedRef.current = false;
+    unconfirmedSessionLockRef.current = false;
+    setPendingCartLocked(false);
+    setLockedPendingSaleId(null);
   }, []);
+
+  const restorePendingCartLock = useCallback((queue: PendingSaleRecord[]) => {
+    const decision = decidePendingCartRestore(
+      queue,
+      readPendingCartLock(),
+      {
+        companyId: userProfile?.company_id ?? null,
+        storeId: resolvedStoreId,
+        cashierId: userProfile?.id ?? null,
+      },
+      {
+        cartLocked: pendingCartLockedRef.current,
+        unconfirmedSessionLock: unconfirmedSessionLockRef.current,
+      }
+    );
+
+    if (decision.action === 'keep_session_lock' || decision.action === 'ignore') {
+      return;
+    }
+
+    if (decision.action === 'clear_locked_cart') {
+      clearPendingCartLock();
+      unlockPendingCartUi();
+      setCart([]);
+      return;
+    }
+
+    const pendingSale = decision.sale;
+    pendingCartLockedRef.current = true;
+    setPendingCartLocked(true);
+    setLockedPendingSaleId(String(pendingSale.pendingSaleId ?? '').trim() || null);
+    setPendingSaleNotice(PENDING_SALE_NOTICE);
+
+    if (Array.isArray(pendingSale.cartSnapshot) && pendingSale.cartSnapshot.length > 0) {
+      setCart(pendingSale.cartSnapshot as CartItem[]);
+    }
+    if (pendingSale.customer && typeof pendingSale.customer === 'object') {
+      setSelectedCustomer(pendingSale.customer as Customer);
+    }
+    setHasSelectedStoreInSession(true);
+    setCurrentStep(3);
+  }, [resolvedStoreId, unlockPendingCartUi, userProfile?.company_id, userProfile?.id]);
+
+  useEffect(() => {
+    const queue = refreshVisiblePendingSales();
+    restorePendingCartLock(queue);
+  }, [refreshVisiblePendingSales, restorePendingCartLock]);
 
 
   // Unit price is edited directly on each line via input
@@ -606,6 +641,14 @@ export default function POS() {
   };
 
   const addToCart = async (product: Product) => {
+    if (pendingCartLockedRef.current) {
+      toast({
+        title: PENDING_SALE_NOTICE,
+        description: "Inicia otra venta si necesitas cobrar un carrito distinto. La venta pendiente sigue en cola.",
+        variant: "destructive",
+      });
+      return;
+    }
     // Get available stock - PRIORITY: Use cached productStock first
     let availableStock = productStock[product.id] ?? 0;
     
@@ -818,12 +861,14 @@ export default function POS() {
   };
 
   const handleUnitPriceChange = (itemId: string, value: string) => {
+    if (pendingCartLockedRef.current) return;
     // Allow any typing; normalize characters but do not commit yet
     const cleaned = value.replace(/,/g, '.').replace(/[^0-9.]/g, '');
     setPriceInputs(prev => ({ ...prev, [itemId]: cleaned }));
   };
 
   const commitUnitPrice = (item: CartItem) => {
+    if (pendingCartLockedRef.current) return;
     const raw = priceInputs[item.id] ?? item.price.toFixed(2);
     const cleaned = raw.replace(/,/g, '.').replace(/[^0-9.]/g, '');
     const parsed = parseFloat(cleaned);
@@ -833,6 +878,7 @@ export default function POS() {
   };
 
   const removeFromCart = (id: string) => {
+    if (pendingCartLockedRef.current) return;
     setCart(cart.filter(item => item.id !== id));
     setPriceInputs(prev => {
       const { [id]: _, ...rest } = prev;
@@ -849,6 +895,7 @@ export default function POS() {
   };
 
   const updateQuantity = async (id: string, change: number) => {
+    if (pendingCartLockedRef.current) return;
     const item = cart.find(item => item.id === id);
     if (!item) return;
     
@@ -927,6 +974,7 @@ export default function POS() {
 
   // Función para actualizar IMEI de un producto en el carrito (inline)
   const updateIMEI = (productId: string, imeiIndex: number, imeiValue: string) => {
+    if (pendingCartLockedRef.current) return;
     setCart(prev => prev.map(item => {
       if (item.id === productId) {
         const currentImeis = item.imeis || [];
@@ -1279,55 +1327,68 @@ export default function POS() {
     if (!navigator.onLine) return;
     if (syncingOfflineSalesRef.current) return;
 
-    const queue = [...loadOfflineSales()];
-    pendingOfflineSalesRef.current = queue;
+    const queueAtStart = loadOfflineSales();
+    pendingOfflineSalesRef.current = queueAtStart;
 
-    if (!queue.length) {
+    if (!queueAtStart.length) {
       return;
     }
 
     syncingOfflineSalesRef.current = true;
-    let queueChanged = false;
-
-    for (let i = 0; i < queue.length; i++) {
-      const pendingSale = queue[i];
-      try {
-        // ✅ Ya no verificamos invoice_number porque el backend lo genera automáticamente
-        const { data, error } = await supabase.rpc('process_sale', pendingSale.saleParams);
-        if (error) {
-          throw error;
-        }
-        if (!data) {
-          throw new Error('No se recibió respuesta del servidor al sincronizar la venta.');
-        }
-
-        const saleId =
-          typeof data === 'string'
-            ? data
-            : Array.isArray(data)
-              ? (data[0] as any)?.id || (data[0] as any)?.sale_id
-              : (data as any)?.id || (data as any)?.sale_id;
-
-        if (!saleId) {
-          throw new Error('No se pudo obtener el identificador de la venta sincronizada.');
-        }
-
-        // ✅ El invoice_number ya viene generado por el backend en la respuesta del RPC
-        // No necesitamos actualizarlo manualmente
+    const { queue, syncedIds, hadFailure } = await syncPendingSalesQueue({
+      rpc: async (saleParams) => {
+        const { data, error } = await supabase.rpc('process_sale', saleParams as never);
+        return { data, error };
+      },
+      onSaleSynced: () => {
         invalidateInventoryDerivedCaches();
-
-        queue.splice(i, 1);
-        i--;
-        queueChanged = true;
-      } catch (error) {
-        console.warn('Sincronización de venta pendiente falló:', error);
-      }
-    }
-
-    persistOfflineSales(queue);
+      },
+    });
     pendingOfflineSalesRef.current = queue;
     syncingOfflineSalesRef.current = false;
-  }, []);
+
+    const remainingVisible = listVisiblePendingSales(queue, {
+      companyId: userProfile?.company_id ?? null,
+      storeId: resolvedStoreId,
+      cashierId: userProfile?.id ?? null,
+    });
+    setVisiblePendingSales(remainingVisible);
+
+    const lock = readPendingCartLock();
+    const lockedSaleStillPending = Boolean(
+      lock &&
+      queue.some((sale) => String(sale.pendingSaleId ?? '').trim() === lock.pendingSaleId)
+    );
+
+    if (lock && !lockedSaleStillPending) {
+      clearPendingCartLock();
+    }
+    if (
+      shouldReleaseLockedCartAfterSync(
+        pendingCartLockedRef.current,
+        lockedSaleStillPending
+      ) &&
+      !unconfirmedSessionLockRef.current
+    ) {
+      pendingCartLockedRef.current = false;
+      setPendingCartLocked(false);
+      setLockedPendingSaleId(null);
+      setCart([]);
+    }
+
+    if (unconfirmedSessionLockRef.current) {
+      setPendingSaleNotice(UNCONFIRMED_LOCAL_SALE_NOTICE);
+    } else if (remainingVisible.length > 0) {
+      setPendingSaleNotice(PENDING_SALE_NOTICE);
+      setPendingSyncFailed(hadFailure);
+    } else if (syncedIds.length > 0) {
+      setPendingSaleNotice(null);
+      setPendingSyncFailed(false);
+    } else {
+      setPendingSaleNotice(null);
+      setPendingSyncFailed(false);
+    }
+  }, [resolvedStoreId, userProfile?.company_id, userProfile?.id]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -1568,9 +1629,48 @@ export default function POS() {
     setCurrentStep(5);
   };
 
+  const startAnotherSaleWhilePending = () => {
+    clearPendingCartLock();
+    pendingCartLockedRef.current = false;
+    unconfirmedSessionLockRef.current = false;
+    setPendingCartLocked(false);
+    setLockedPendingSaleId(null);
+    setCart([]);
+    setSelectedPaymentMethod("");
+    setIsKreceEnabled(false);
+    setKreceInitialAmount(0);
+    setKrecePercentageInput("");
+    setKreceUsdInput("");
+    setKreceInitialMode("percentage");
+    setIsCasheaEnabled(false);
+    setCasheaInitialAmount(0);
+    setCasheaPercentageInput("");
+    setCasheaUsdInput("");
+    setCasheaInitialMode("percentage");
+    setIsMixedPayment(false);
+    setMixedPayments([]);
+    setCurrentStep(3);
+    setPendingSaleNotice(
+      visiblePendingSales.length > 0 ? PENDING_SALE_NOTICE : null
+    );
+  };
+
   const processSale = async () => {
     // Prevenir procesamiento múltiple simultáneo
     if (isProcessingSale) {
+      return;
+    }
+
+    if (pendingCartLockedRef.current) {
+      toast({
+        title: unconfirmedSessionLockRef.current
+          ? UNCONFIRMED_LOCAL_SALE_NOTICE
+          : PENDING_SALE_NOTICE,
+        description: unconfirmedSessionLockRef.current
+          ? UNCONFIRMED_LOCAL_SALE_NOTICE
+          : "La venta sigue pendiente de confirmación. No vuelvas a cobrar este carrito.",
+        variant: "destructive",
+      });
       return;
     }
 
@@ -1876,20 +1976,56 @@ export default function POS() {
 
         // Manejar errores de red guardando venta offline
         if (isNetworkError(error)) {
-          const updatedQueue = storeOfflineSale({
+          const stored = storeOfflineSale({
             saleParams,
             cartSnapshot: cart,
             customer: selectedCustomer,
             createdAt: new Date().toISOString(),
             store_id: storeId,
+            company_id: userProfile.company_id,
+            cashier_id: userProfile.id,
             total_usd: totalUSD,
           });
-          if (updatedQueue) {
-            pendingOfflineSalesRef.current = updatedQueue;
+          if (stored.ok) {
+            pendingOfflineSalesRef.current = stored.queue;
+            const lockSaved = persistPendingCartLock({
+              pendingSaleId: stored.pendingSaleId,
+              companyId: String(userProfile.company_id),
+              storeId: String(storeId),
+              cashierId: String(userProfile.id),
+            });
+            pendingCartLockedRef.current = true;
+            setPendingCartLocked(true);
+            setLockedPendingSaleId(stored.pendingSaleId);
+            setPendingSaleNotice(PENDING_SALE_NOTICE);
+            setPendingSyncFailed(false);
+            setVisiblePendingSales(
+              listVisiblePendingSales(stored.queue, {
+                companyId: userProfile.company_id,
+                storeId,
+                cashierId: userProfile.id,
+              })
+            );
+            if (!lockSaved) {
+              toast({
+                title: PENDING_SALE_NOTICE,
+                description: "La venta quedó en cola, pero no se pudo recordar el bloqueo del carrito tras recargar.",
+                variant: "destructive",
+              });
+            }
+          } else {
+            unconfirmedSessionLockRef.current = true;
+            pendingCartLockedRef.current = true;
+            setPendingCartLocked(true);
+            setLockedPendingSaleId(null);
+            setPendingSaleNotice(UNCONFIRMED_LOCAL_SALE_NOTICE);
+            setPendingSyncFailed(false);
+            toast({
+              title: UNCONFIRMED_LOCAL_SALE_NOTICE,
+              description: UNCONFIRMED_LOCAL_SALE_NOTICE,
+              variant: "destructive",
+            });
           }
-          alert(
-            `La venta se almacenó temporalmente por falla de red. Se procesará automáticamente cuando se restablezca la conexión.`
-          );
         } else {
           toast({
             title: "Error al procesar venta",
@@ -2323,6 +2459,42 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
           </div>
         )}
       </div>
+
+      {(pendingSaleNotice || visiblePendingSales.length > 0) && (
+        <div className="flex-shrink-0 mx-4 mt-3 p-3 rounded-lg border border-amber-400/70 bg-amber-500/15">
+          <p className="text-sm font-semibold text-amber-100">
+            {pendingSaleNotice || PENDING_SALE_NOTICE}
+          </p>
+          {pendingSyncFailed && (
+            <p className="text-xs text-amber-50 mt-1">
+              La venta sigue pendiente de confirmación.
+            </p>
+          )}
+          {visiblePendingSales.length > 0 && (
+            <ul className="mt-2 space-y-1 text-xs text-amber-50">
+              {visiblePendingSales.map((sale) => (
+                <li key={sale.pendingSaleId}>
+                  {sale.kind === 'own'
+                    ? `Pendiente propia${sale.createdAt ? ` · ${new Date(sale.createdAt).toLocaleString('es-VE')}` : ''}${sale.totalUsd != null ? ` · $${sale.totalUsd.toFixed(2)}` : ''}`
+                    : 'Hay una venta pendiente de otro operador en esta sucursal.'}
+                </li>
+              ))}
+            </ul>
+          )}
+          {pendingCartLocked && (
+            <div className="mt-3">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={startAnotherSaleWhilePending}
+              >
+                Iniciar otra venta
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
       
       {/* ===== CONTENIDO PRINCIPAL (Scrollable) ===== */}
       <div className="flex-1 overflow-y-auto p-4">
@@ -2782,6 +2954,7 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
                             variant="ghost"
                             className="w-7 h-7 text-destructive hover:bg-destructive/10"
                             onClick={() => removeFromCart(item.id)}
+                            disabled={pendingCartLocked}
                           >
                             <Trash2 className="w-4 h-4" />
                           </Button>
@@ -2796,6 +2969,7 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
                               value={priceInputs[item.id] ?? item.price.toFixed(2)}
                               onChange={(e) => handleUnitPriceChange(item.id, e.target.value)}
                               onBlur={() => commitUnitPrice(item)}
+                              disabled={pendingCartLocked}
                               className="w-20 h-8 text-sm text-right glass-input text-white"
                               step="0.01"
                             />
@@ -2808,7 +2982,7 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
                               variant="outline"
                               className="w-7 h-7"
                               onClick={() => updateQuantity(item.id, -1).catch(console.error)}
-                              disabled={item.quantity <= 1}
+                              disabled={pendingCartLocked || item.quantity <= 1}
                             >
                               <Minus className="w-3 h-3" />
                             </Button>
@@ -2818,6 +2992,7 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
                               variant="outline"
                               className="w-7 h-7"
                               onClick={() => updateQuantity(item.id, 1).catch(console.error)}
+                              disabled={pendingCartLocked}
                             >
                               <Plus className="w-3 h-3" />
                             </Button>
@@ -3833,6 +4008,7 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
               disabled={
                 isSaleConfirmedAndCompleted ||
                 isProcessingSale ||
+                pendingCartLocked ||
                 cart.length === 0 || 
                 !financingInitialReady ||
                 (
@@ -4097,6 +4273,7 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
                   cart.length === 0 ||
                   isProcessingSale ||
                   isSaleConfirmedAndCompleted ||
+                  pendingCartLocked ||
                   !hasValidStore ||
                   !cartPhoneImeiValidation.ok
                 }
@@ -4340,7 +4517,7 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
                 await processSale();
               }}
               className="bg-primary-dark glow-primary"
-              disabled={isProcessingSale || !hasValidStore || !cartPhoneImeiValidation.ok}
+              disabled={isProcessingSale || pendingCartLocked || !hasValidStore || !cartPhoneImeiValidation.ok}
               title={
                 !hasValidStore
                   ? "Debes seleccionar una sucursal específica para realizar ventas"
