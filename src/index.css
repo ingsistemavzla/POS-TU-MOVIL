@@ -291,6 +291,61 @@
     color: rgba(255, 255, 255, 0.5) !important;
   }
 
+  /* Autocompletado: solo campos con superficie oscura real.
+     El fondo se pinta con box-shadow inset; el foco usa outline para no perder el anillo. */
+  input.ui-field:-webkit-autofill,
+  input.ui-field:-webkit-autofill:hover,
+  input.ui-field:-webkit-autofill:focus,
+  input.ui-field:-webkit-autofill:focus-visible,
+  textarea.ui-field:-webkit-autofill,
+  textarea.ui-field:-webkit-autofill:hover,
+  textarea.ui-field:-webkit-autofill:focus,
+  textarea.ui-field:-webkit-autofill:focus-visible,
+  input.glass-input:-webkit-autofill,
+  input.glass-input:-webkit-autofill:hover,
+  input.glass-input:-webkit-autofill:focus,
+  input.glass-input:-webkit-autofill:focus-visible,
+  input.glass-card:-webkit-autofill,
+  input.glass-card:-webkit-autofill:hover,
+  input.glass-card:-webkit-autofill:focus,
+  input.glass-card:-webkit-autofill:focus-visible,
+  .glass-card input[type="text"]:-webkit-autofill,
+  .glass-card input[type="text"]:-webkit-autofill:hover,
+  .glass-card input[type="text"]:-webkit-autofill:focus,
+  .glass-card input[type="text"]:-webkit-autofill:focus-visible,
+  .glass-card input[type="email"]:-webkit-autofill,
+  .glass-card input[type="email"]:-webkit-autofill:hover,
+  .glass-card input[type="email"]:-webkit-autofill:focus,
+  .glass-card input[type="email"]:-webkit-autofill:focus-visible,
+  .glass-card input[type="password"]:-webkit-autofill,
+  .glass-card input[type="password"]:-webkit-autofill:hover,
+  .glass-card input[type="password"]:-webkit-autofill:focus,
+  .glass-card input[type="password"]:-webkit-autofill:focus-visible {
+    -webkit-text-fill-color: #e4e4e7 !important;
+    caret-color: #e4e4e7;
+    box-shadow: 0 0 0 1000px rgba(17, 24, 39, 0.92) inset !important;
+    -webkit-box-shadow: 0 0 0 1000px rgba(17, 24, 39, 0.92) inset !important;
+    transition: background-color 99999s ease-out;
+  }
+
+  input.ui-field:-webkit-autofill:focus,
+  input.ui-field:-webkit-autofill:focus-visible,
+  textarea.ui-field:-webkit-autofill:focus,
+  textarea.ui-field:-webkit-autofill:focus-visible,
+  input.glass-input:-webkit-autofill:focus,
+  input.glass-input:-webkit-autofill:focus-visible,
+  input.glass-card:-webkit-autofill:focus,
+  input.glass-card:-webkit-autofill:focus-visible,
+  .glass-card input[type="text"]:-webkit-autofill:focus,
+  .glass-card input[type="text"]:-webkit-autofill:focus-visible,
+  .glass-card input[type="email"]:-webkit-autofill:focus,
+  .glass-card input[type="email"]:-webkit-autofill:focus-visible,
+  .glass-card input[type="password"]:-webkit-autofill:focus,
+  .glass-card input[type="password"]:-webkit-autofill:focus-visible {
+    outline: 2px solid #10b981 !important;
+    outline-offset: 2px;
+  }
+
   /* Reglas de Tipografía para Glass (Alta Legibilidad) */
   .text-glass-primary {
     color: #FFFFFF;

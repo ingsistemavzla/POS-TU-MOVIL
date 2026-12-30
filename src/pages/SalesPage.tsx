@@ -1554,7 +1554,7 @@ export default function SalesPage() {
               <div className="flex items-center space-x-2">
                 <Label htmlFor="salesHistorySearch" className="text-sm whitespace-nowrap">Buscar:</Label>
                 <div className="relative">
-                  <Search className="absolute left-2 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                  <Search className="absolute left-2 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" />
                   <Input
                     id="salesHistorySearch"
                     value={searchInput}

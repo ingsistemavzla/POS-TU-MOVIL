@@ -807,7 +807,7 @@ export default function Users() {
                   <div className="space-y-2">
                     <Label>Rol</Label>
                     <select
-                      className="w-full bg-background border rounded-md px-3 py-2"
+                      className="w-full rounded-md border border-white/20 bg-[rgba(17,24,39,0.8)] px-3 py-2 text-zinc-200"
                       value={createRole}
                       onChange={(e) => setCreateRole(e.target.value as any)}
                     >
@@ -825,10 +825,10 @@ export default function Users() {
                       </Label>
                       <select
                         id="create-store-select"
-                        className={`w-full bg-background border rounded-md px-3 py-2 transition-colors ${
+                        className={`w-full rounded-md border bg-[rgba(17,24,39,0.8)] px-3 py-2 text-zinc-200 transition-colors ${
                           createRole === 'manager' && !createStoreId 
                             ? 'border-red-500 focus:border-red-500 focus:ring-red-500' 
-                            : 'border-border focus:border-primary'
+                            : 'border-white/20 focus:border-primary'
                         }`}
                         value={createStoreId}
                         onChange={(e) => setCreateStoreId(e.target.value)}
@@ -1465,7 +1465,7 @@ export default function Users() {
                 <div className="space-y-2">
                   <Label>Rol</Label>
                   <select
-                    className="w-full bg-background border rounded-md px-3 py-2"
+                    className="w-full rounded-md border border-white/20 bg-[rgba(17,24,39,0.8)] px-3 py-2 text-zinc-200"
                     value={editRole}
                     onChange={(e) => {
                       setEditRole(e.target.value as any);
@@ -1487,7 +1487,7 @@ export default function Users() {
                   <div className="space-y-2">
                     <Label>Tienda asignada</Label>
                     <select
-                      className="w-full bg-background border rounded-md px-3 py-2"
+                      className="w-full rounded-md border border-white/20 bg-[rgba(17,24,39,0.8)] px-3 py-2 text-zinc-200"
                       value={editStoreId}
                       onChange={(e) => setEditStoreId(e.target.value)}
                     >
