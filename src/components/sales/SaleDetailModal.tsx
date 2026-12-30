@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import {
   Dialog,
   DialogContent,
@@ -38,6 +38,11 @@ import { generateInvoicePDF } from "@/utils/invoicePdfGenerator";
 import { useToast } from "@/hooks/use-toast";
 import { ConfirmDeleteModal } from "@/components/ui/ConfirmDeleteModal";
 import { invalidateInventoryDerivedCaches } from "@/utils/invalidateInventoryDerivedCaches";
+import { useInventoryAuthorization } from "@/contexts/InventoryAuthorizationContext";
+import {
+  deletedSaleToastCopy,
+  executeAuthorizedSaleDelete,
+} from "@/utils/authorizedSaleDelete";
 
 interface SaleDetailModalProps {
   saleId: string | null;
@@ -92,12 +97,18 @@ interface SaleDetail {
 export function SaleDetailModal({ saleId, open, onOpenChange, onSaleDeleted }: SaleDetailModalProps) {
   const { userProfile } = useAuth();
   const { toast } = useToast();
+  const { requestInventoryAuthorization } = useInventoryAuthorization();
   const [sale, setSale] = useState<SaleDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [storeInfo, setStoreInfo] = useState<any>(null);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [deletingSale, setDeletingSale] = useState(false);
+  const openRef = useRef(open);
+  const saleIdRef = useRef(saleId);
+  const deleteInFlightRef = useRef(false);
+  openRef.current = open;
+  saleIdRef.current = saleId;
 
   const fetchSaleDetails = async (id: string) => {
     if (!userProfile?.company_id) {
@@ -506,36 +517,54 @@ export function SaleDetailModal({ saleId, open, onOpenChange, onSaleDeleted }: S
 
   const handleConfirmDelete = async () => {
     if (!sale || !userProfile?.company_id) return;
+    if (deleteInFlightRef.current) return;
 
+    const targetSaleId = sale.id;
+    const invoiceLabel = sale.invoice_number || sale.id.slice(0, 8);
     setDeletingSale(true);
+    setShowDeleteModal(false);
 
     try {
-      const { data: result, error } = await supabase.rpc('delete_sale_and_restore_inventory', {
-        p_sale_id: sale.id
+      // Confirmación ya aceptada: pedir PIN de esa factura y solo entonces borrar.
+      // El PIN no se guarda ni se envía al servidor.
+      // El botón de detalle no filtra por rol. Producción acepta admin y manager
+      // de la misma empresa para ventas completed. Esta fase no cambia permisos.
+      const outcome = await executeAuthorizedSaleDelete({
+        saleId: targetSaleId,
+        getCurrentSaleId: () => (openRef.current ? saleIdRef.current : null),
+        isContextActive: () => openRef.current,
+        requestAuthorization: requestInventoryAuthorization,
+        invokeDelete: (id) =>
+          supabase.rpc('delete_sale_and_restore_inventory', {
+            p_sale_id: id,
+          }),
+        inFlight: deleteInFlightRef,
       });
 
-      if (error) {
-        console.error('Error deleting sale:', error);
-        throw new Error(error.message);
+      if (outcome.status === 'aborted') {
+        return;
       }
 
-      if (result && (result as any).success) {
+      if (outcome.status === 'transport_error' || outcome.status === 'rejected') {
         toast({
-          title: "Venta eliminada",
-          description: `La venta ha sido eliminada exitosamente. Se repuso el inventario de ${(result as any).items_count} productos.`,
-          variant: "success",
+          title: "Error al eliminar venta",
+          description: outcome.message,
+          variant: "destructive",
         });
+        return;
+      }
 
-        invalidateInventoryDerivedCaches();
-        
-        // Close modals and refresh data
-        setShowDeleteModal(false);
-        onOpenChange(false);
-        if (onSaleDeleted) {
-          onSaleDeleted();
-        }
-      } else {
-        throw new Error((result as any)?.error || 'Error desconocido al eliminar la venta');
+      const copy = deletedSaleToastCopy(invoiceLabel, outcome.warnings);
+      toast({
+        title: copy.title,
+        description: copy.description,
+        variant: copy.variant,
+      });
+
+      invalidateInventoryDerivedCaches();
+      onOpenChange(false);
+      if (onSaleDeleted) {
+        onSaleDeleted();
       }
     } catch (error) {
       console.error('Error deleting sale:', error);
@@ -857,6 +886,9 @@ export function SaleDetailModal({ saleId, open, onOpenChange, onSaleDeleted }: S
                 <Download className="w-4 h-4 mr-2" />
                 Descargar PDF
               </Button>
+              {/* Visibilidad actual: el detalle no filtra por rol.
+                  Producción acepta admin y manager de la misma empresa para ventas completed.
+                  Esta fase no cambia permisos. */}
               <Button 
                 variant="destructive" 
                 onClick={handleDeleteSale}

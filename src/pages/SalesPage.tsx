@@ -65,6 +65,11 @@ import { SaleDetailModal } from "@/components/sales/SaleDetailModal";
 import { ConfirmDeleteModal } from "@/components/ui/ConfirmDeleteModal";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
+import { useInventoryAuthorization } from "@/contexts/InventoryAuthorizationContext";
+import {
+  deletedSaleToastCopy,
+  executeAuthorizedSaleDelete,
+} from "@/utils/authorizedSaleDelete";
 import { PRODUCT_CATEGORIES, getCategoryLabel } from "@/constants/categories";
 import { generateSalesReportPdf } from "@/lib/reports/salesReport";
 import type jsPDF from "jspdf";
@@ -85,6 +90,7 @@ import { formatVenezuelaDateTime } from "@/utils/venezuelaTime";
 export default function SalesPage() {
   const { toast } = useToast();
   const { userProfile } = useAuth();
+  const { requestInventoryAuthorization } = useInventoryAuthorization();
   const { selectedStoreId, setSelectedStoreId, availableStores } = useStore();
   const {
     data,
@@ -109,6 +115,9 @@ export default function SalesPage() {
     invoice_number: string;
   } | null>(null);
   const [deletingSale, setDeletingSale] = useState(false);
+  const saleToDeleteRef = useRef<{ id: string; invoice_number: string } | null>(null);
+  const deleteInFlightRef = useRef(false);
+  saleToDeleteRef.current = saleToDelete;
   
   // Estados para filtros rápidos
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string>('all');
@@ -1212,65 +1221,50 @@ export default function SalesPage() {
 
   const handleConfirmDelete = async () => {
     if (!saleToDelete || !userProfile?.company_id) return;
+    if (deleteInFlightRef.current) return;
 
+    const targetSale = saleToDelete;
     setDeletingSale(true);
+    setShowDeleteModal(false);
 
     try {
-      // Llamar a la función RPC delete_sale_and_restore_inventory
-      const { data: result, error } = await supabase.rpc('delete_sale_and_restore_inventory', {
-        p_sale_id: saleToDelete.id
+      // Confirmación ya aceptada: pedir PIN de esa factura y solo entonces borrar.
+      // El PIN no se guarda ni se envía al servidor.
+      const outcome = await executeAuthorizedSaleDelete({
+        saleId: targetSale.id,
+        getCurrentSaleId: () => saleToDeleteRef.current?.id ?? null,
+        isContextActive: () => true,
+        requestAuthorization: requestInventoryAuthorization,
+        invokeDelete: (saleId) =>
+          supabase.rpc('delete_sale_and_restore_inventory', {
+            p_sale_id: saleId,
+          }),
+        inFlight: deleteInFlightRef,
       });
 
-      if (error) {
-        console.error('Error deleting sale:', error);
-        throw new Error(error.message);
+      if (outcome.status === 'aborted') {
+        return;
       }
 
-      // Verificar si la respuesta es exitosa
-      // La función puede retornar un objeto con success o directamente un mensaje
-      if (result) {
-        const response = result as any;
-        
-        // Si retorna un objeto con success
-        if (response.success === true || response.success === false) {
-          if (response.success) {
-            toast({
-              title: "Venta eliminada",
-              description: response.message || `La venta ${saleToDelete.invoice_number} ha sido eliminada exitosamente. Se repuso el inventario.`,
-              variant: "success",
-            });
-
-            invalidateInventoryDerivedCaches();
-            
-            // Refresh the data to update the list
-            refreshData();
-            
-            // Close modal
-            setShowDeleteModal(false);
-            setSaleToDelete(null);
-          } else {
-            throw new Error(response.error || response.message || 'Error desconocido al eliminar la venta');
-          }
-        } else {
-          // Si retorna directamente un mensaje de éxito (string o UUID)
-          toast({
-            title: "Venta eliminada",
-            description: `La venta ${saleToDelete.invoice_number} ha sido eliminada exitosamente. Se repuso el inventario.`,
-            variant: "success",
-          });
-
-          invalidateInventoryDerivedCaches();
-          
-          // Refresh the data to update the list
-          refreshData();
-          
-          // Close modal
-          setShowDeleteModal(false);
-          setSaleToDelete(null);
-        }
-      } else {
-        throw new Error('No se recibió respuesta del servidor');
+      if (outcome.status === 'transport_error' || outcome.status === 'rejected') {
+        toast({
+          title: "Error al eliminar venta",
+          description: outcome.message,
+          variant: "destructive",
+        });
+        return;
       }
+
+      const copy = deletedSaleToastCopy(targetSale.invoice_number, outcome.warnings);
+      toast({
+        title: copy.title,
+        description: copy.description,
+        variant: copy.variant,
+      });
+
+      invalidateInventoryDerivedCaches();
+      refreshData();
+      setSaleToDelete(null);
     } catch (error) {
       console.error('Error deleting sale:', error);
       toast({
@@ -1280,6 +1274,9 @@ export default function SalesPage() {
       });
     } finally {
       setDeletingSale(false);
+      if (saleToDeleteRef.current?.id === targetSale.id) {
+        setSaleToDelete(null);
+      }
     }
   };
 
@@ -1945,7 +1942,8 @@ export default function SalesPage() {
                               </Button>
                             </TableCell>
                             <TableCell>
-                              {/* 🛡️ Conditional Rendering: Solo admins pueden eliminar ventas */}
+                              {/* Visibilidad actual: admin y master_admin. Producción acepta admin y manager
+                                  de la misma empresa para ventas completed. Esta fase no cambia permisos. */}
                               {userProfile?.role === 'master_admin' || userProfile?.role === 'admin' ? (
                                 <Button
                                   variant="ghost"
