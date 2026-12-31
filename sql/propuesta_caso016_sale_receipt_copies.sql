@@ -112,8 +112,21 @@ BEGIN
     RETURN false;
   END IF;
 
-  RETURN v_sale.cashier_id IS NOT DISTINCT FROM v_actor.user_id
-     AND v_sale.company_id IS NOT DISTINCT FROM v_actor.company_id
+  IF v_sale.cashier_id IS DISTINCT FROM v_actor.user_id
+     OR v_sale.company_id IS DISTINCT FROM v_actor.company_id THEN
+    RETURN false;
+  END IF;
+
+  IF v_actor.role = 'admin' THEN
+    RETURN EXISTS (
+      SELECT 1
+      FROM public.stores st
+      WHERE st.id = v_sale.store_id
+        AND st.company_id = v_actor.company_id
+    );
+  END IF;
+
+  RETURN v_actor.assigned_store_id IS NOT NULL
      AND v_sale.store_id IS NOT DISTINCT FROM v_actor.assigned_store_id;
 END;
 $$;
@@ -160,6 +173,7 @@ CREATE POLICY sale_receipt_copies_insert
 
 REVOKE ALL ON TABLE public.sale_receipt_copies FROM PUBLIC;
 REVOKE ALL ON TABLE public.sale_receipt_copies FROM anon;
+REVOKE ALL ON TABLE public.sale_receipt_copies FROM authenticated;
 GRANT SELECT, INSERT ON TABLE public.sale_receipt_copies TO authenticated;
 GRANT ALL ON TABLE public.sale_receipt_copies TO postgres;
 GRANT ALL ON TABLE public.sale_receipt_copies TO service_role;
