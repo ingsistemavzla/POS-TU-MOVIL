@@ -33,7 +33,13 @@ import {
 import { supabase } from "@/integrations/supabase/client";
 import { formatCurrency } from "@/utils/currency";
 import { useAuth } from "@/contexts/AuthContext";
-import { printInvoice } from "@/utils/printInvoice";
+import { printInvoice, printInvoiceHtml } from "@/utils/printInvoice";
+import { sanitizeReceiptHtml } from "@/utils/receiptHtml";
+import {
+  RECEIPT_COPY_RECONSTRUCTED,
+  loadSaleReceiptCopy,
+} from "@/utils/saleReceiptCopy";
+import { createSupabaseReceiptCopyStore } from "@/utils/saleReceiptCopyClient";
 import { generateInvoicePDF } from "@/utils/invoicePdfGenerator";
 import { useToast } from "@/hooks/use-toast";
 import { ConfirmDeleteModal } from "@/components/ui/ConfirmDeleteModal";
@@ -104,6 +110,9 @@ export function SaleDetailModal({ saleId, open, onOpenChange, onSaleDeleted }: S
   const [storeInfo, setStoreInfo] = useState<any>(null);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [deletingSale, setDeletingSale] = useState(false);
+  const [receiptCopyHtml, setReceiptCopyHtml] = useState<string | null>(null);
+  const [showReceiptCopy, setShowReceiptCopy] = useState(false);
+  const receiptCopyStoreRef = useRef(createSupabaseReceiptCopyStore());
   const openRef = useRef(open);
   const saleIdRef = useRef(saleId);
   const deleteInFlightRef = useRef(false);
@@ -335,6 +344,10 @@ export function SaleDetailModal({ saleId, open, onOpenChange, onSaleDeleted }: S
 
       console.log('Transformed sale:', transformedSale);
       setSale(transformedSale);
+      const storedCopy = await loadSaleReceiptCopy(receiptCopyStoreRef.current, id);
+      if (saleIdRef.current === id && openRef.current) {
+        setReceiptCopyHtml(storedCopy);
+      }
 
     } catch (err) {
       console.error('Error fetching sale details:', err);
@@ -370,6 +383,8 @@ export function SaleDetailModal({ saleId, open, onOpenChange, onSaleDeleted }: S
     } else {
       setSale(null);
       setStoreInfo(null);
+      setReceiptCopyHtml(null);
+      setShowReceiptCopy(false);
     }
   }, [saleId, open]);
 
@@ -413,6 +428,20 @@ export function SaleDetailModal({ saleId, open, onOpenChange, onSaleDeleted }: S
     if (!sale) return;
 
     try {
+      if (receiptCopyHtml) {
+        printInvoiceHtml(receiptCopyHtml);
+        toast({
+          title: "Impresión iniciada",
+          description: "La copia original se está enviando a la impresora",
+        });
+        return;
+      }
+
+      toast({
+        title: RECEIPT_COPY_RECONSTRUCTED,
+        description: RECEIPT_COPY_RECONSTRUCTED,
+      });
+
       // Fetch store info if not already loaded
       if (!storeInfo) {
         await fetchStoreInfo(sale.store_id);
@@ -456,6 +485,17 @@ export function SaleDetailModal({ saleId, open, onOpenChange, onSaleDeleted }: S
         variant: "destructive",
       });
     }
+  };
+
+  const handleOpenReceiptCopy = () => {
+    if (!receiptCopyHtml) {
+      toast({
+        title: RECEIPT_COPY_RECONSTRUCTED,
+        description: RECEIPT_COPY_RECONSTRUCTED,
+      });
+      return;
+    }
+    setShowReceiptCopy(true);
   };
 
   // Handle download PDF
@@ -869,6 +909,19 @@ export function SaleDetailModal({ saleId, open, onOpenChange, onSaleDeleted }: S
 
             {/* Actions */}
             <div className="flex justify-end space-x-2 pt-4">
+              {receiptCopyHtml ? (
+                <Button
+                  variant="outline"
+                  onClick={handleOpenReceiptCopy}
+                  disabled={!sale || loading}
+                >
+                  Ver copia original
+                </Button>
+              ) : (
+                <p className="text-sm text-amber-200 mr-auto self-center">
+                  {RECEIPT_COPY_RECONSTRUCTED}
+                </p>
+              )}
               <Button 
                 variant="default" 
                 onClick={handlePrintInvoice}
@@ -901,6 +954,34 @@ export function SaleDetailModal({ saleId, open, onOpenChange, onSaleDeleted }: S
           </div>
         )}
       </DialogContent>
+
+      {showReceiptCopy && receiptCopyHtml && (
+        <Dialog open={showReceiptCopy} onOpenChange={setShowReceiptCopy}>
+          <DialogContent className="max-w-md">
+            <DialogHeader>
+              <DialogTitle>Copia original del ticket</DialogTitle>
+              <DialogDescription>
+                Documento guardado al confirmar la venta.
+              </DialogDescription>
+            </DialogHeader>
+            <iframe
+              title="Copia original del ticket"
+              sandbox=""
+              srcDoc={sanitizeReceiptHtml(receiptCopyHtml)}
+              className="w-full h-[70vh] bg-white rounded border"
+            />
+            <div className="flex justify-end">
+              <Button
+                onClick={() => printInvoiceHtml(receiptCopyHtml)}
+                className="bg-emerald-600 hover:bg-emerald-700 text-white"
+              >
+                <Printer className="w-4 h-4 mr-2" />
+                Reimprimir copia
+              </Button>
+            </div>
+          </DialogContent>
+        </Dialog>
+      )}
 
       {/* Confirm Delete Modal */}
       <ConfirmDeleteModal

@@ -1,23 +1,29 @@
 /**
- * Función para imprimir facturas en formato de impresora térmica estándar de 88mm
- * Configurada para el tamaño estándar de tickets térmicos
- * Tamaño mínimo de fuente: 14px para máxima legibilidad
- * Toda la letra es negrita para mejor legibilidad
- * Fuente: Courier Prime para estilo profesional y legibilidad
- * Impresión directa a impresora POS-80C
+ * Ticket térmico 88mm. La generación del HTML queda separada de la impresión.
+ * El logo va embebido para que la copia no dependa de /logo_factura.png.
  */
 
-interface SaleData {
+import { RECEIPT_LOGO_DATA_URI } from './receiptLogoDataUri';
+import {
+  RECEIPT_COPY_CSP,
+  escapeHtml,
+  sanitizeReceiptHtml,
+} from './receiptHtml';
+
+export interface InvoiceSaleItem {
+  id: string;
+  name: string;
+  sku?: string;
+  price: number;
+  quantity: number;
+  imei?: string;
+}
+
+export interface InvoiceSaleData {
   invoice_number: string;
   customer: string;
   customer_id: string | null;
-  items: Array<{
-    id: string;
-    name: string;
-    sku: string;
-    price: number;
-    quantity: number;
-  }>;
+  items: InvoiceSaleItem[];
   subtotal_usd: number;
   tax_amount_usd: number;
   total_usd: number;
@@ -36,34 +42,53 @@ interface SaleData {
   cashier_name?: string;
 }
 
-export const printInvoice = (saleData: SaleData, taxRate?: number, receiptFooter?: string) => {
-  console.log('🖨️ printInvoice - Iniciando impresión de factura:', saleData.invoice_number);
-  
-  const formatCurrency = (amount: number, currency: 'USD' | 'BS') => {
-    return new Intl.NumberFormat('es-VE', {
-      style: 'currency',
-      currency: currency === 'USD' ? 'USD' : 'VES',
-      minimumFractionDigits: 2
-    }).format(amount);
-  };
+export interface BuildInvoiceHtmlOptions {
+  logoDataUri?: string;
+}
 
-  const formatDate = (dateString: string) => {
-    return new Date(dateString).toLocaleString('es-VE', {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit'
-    });
-  };
+const formatBs = (amount: number): string => amount.toFixed(2);
 
-  // Crear contenido HTML para impresión directa
-  const printContent = `
-    <!DOCTYPE html>
+export const buildInvoiceHtml = (
+  saleData: InvoiceSaleData,
+  _taxRate?: number,
+  receiptFooter?: string,
+  options?: BuildInvoiceHtmlOptions
+): string => {
+  const logoSrc = options?.logoDataUri || RECEIPT_LOGO_DATA_URI;
+  const footer = escapeHtml(receiptFooter || '¡Gracias por su compra!');
+  const saleDate = new Date(saleData.sale_date);
+  const dateText = Number.isNaN(saleDate.getTime())
+    ? ''
+    : saleDate.toLocaleDateString('es-VE');
+  const timeText = Number.isNaN(saleDate.getTime())
+    ? ''
+    : saleDate.toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit' });
+
+  const itemsHtml = saleData.items
+    .map((item) => {
+      const unitBs = formatBs(item.price * saleData.bcv_rate);
+      const lineBs = formatBs(item.price * item.quantity * saleData.bcv_rate);
+      const imeiHtml = item.imei
+        ? `<div class="item-imei" style="font-size: 12px; color: #666; margin: 2px 0;">IMEI: ${escapeHtml(item.imei)}</div>`
+        : '';
+      return `
+          <div class="item">
+            <div class="item-name">${escapeHtml(item.name)}</div>
+            ${imeiHtml}
+            <div class="item-line">
+              <span>${escapeHtml(item.quantity)} x Bs ${unitBs}</span>
+              <span>Bs ${lineBs}</span>
+            </div>
+          </div>`;
+    })
+    .join('');
+
+  return `<!DOCTYPE html>
     <html>
     <head>
       <meta charset="utf-8">
-      <title>Factura ${saleData.invoice_number}</title>
+      <meta http-equiv="Content-Security-Policy" content="${RECEIPT_COPY_CSP}">
+      <title>Factura ${escapeHtml(saleData.invoice_number)}</title>
       <style>
         @media print {
           @page {
@@ -279,14 +304,13 @@ export const printInvoice = (saleData: SaleData, taxRate?: number, receiptFooter
     </head>
     <body>
       <div class="header">
-        <img src="/logo_factura.png" alt="Logo" class="logo" />
+        <img src="${logoSrc}" alt="Logo" class="logo" />
         
-        <!-- Información Fiscal Completa de la Tienda -->
-        ${saleData.store_info?.tax_id ? `<div class="tax-id">RIF: ${saleData.store_info.tax_id}</div>` : ''}
-        <div class="company-name">${saleData.store_info?.business_name || 'PUNTO DE ENTREGA'}</div>
-        ${saleData.store_info?.fiscal_address ? `<div class="fiscal-address">${saleData.store_info.fiscal_address}</div>` : ''}
-        ${saleData.store_info?.phone_fiscal ? `<div class="fiscal-phone">Tel: ${saleData.store_info.phone_fiscal}</div>` : ''}
-        ${saleData.store_info?.email_fiscal ? `<div class="fiscal-email">Email: ${saleData.store_info.email_fiscal}</div>` : ''}
+        ${saleData.store_info?.tax_id ? `<div class="tax-id">RIF: ${escapeHtml(saleData.store_info.tax_id)}</div>` : ''}
+        <div class="company-name">${escapeHtml(saleData.store_info?.business_name || 'PUNTO DE ENTREGA')}</div>
+        ${saleData.store_info?.fiscal_address ? `<div class="fiscal-address">${escapeHtml(saleData.store_info.fiscal_address)}</div>` : ''}
+        ${saleData.store_info?.phone_fiscal ? `<div class="fiscal-phone">Tel: ${escapeHtml(saleData.store_info.phone_fiscal)}</div>` : ''}
+        ${saleData.store_info?.email_fiscal ? `<div class="fiscal-email">Email: ${escapeHtml(saleData.store_info.email_fiscal)}</div>` : ''}
         
         <div class="separator"></div>
         
@@ -294,45 +318,35 @@ export const printInvoice = (saleData: SaleData, taxRate?: number, receiptFooter
         
         <div class="header-details">
           <div class="customer-info">
-          <div>${saleData.invoice_number}</div>
-            ${saleData.customer_id ? `<div>Cédula: ${saleData.customer_id}</div>` : ''}
-            <div>Cliente: ${saleData.customer}</div>
+          <div>${escapeHtml(saleData.invoice_number)}</div>
+            ${saleData.customer_id ? `<div>Cédula: ${escapeHtml(saleData.customer_id)}</div>` : ''}
+            <div>Cliente: ${escapeHtml(saleData.customer)}</div>
           </div>
           <div class="invoice-info">
-            <div>Fecha: ${new Date(saleData.sale_date).toLocaleDateString('es-VE')}</div>
-            <div>Hora: ${new Date(saleData.sale_date).toLocaleTimeString('es-VE', {hour: '2-digit', minute: '2-digit'})}</div>
-            <div>Cajero: ${saleData.cashier_name || 'Sistema'}</div>
+            <div>Fecha: ${escapeHtml(dateText)}</div>
+            <div>Hora: ${escapeHtml(timeText)}</div>
+            <div>Cajero: ${escapeHtml(saleData.cashier_name || 'Sistema')}</div>
           </div>
         </div>
       </div>
       
       <div class="items">
-        ${saleData.items.map(item => `
-          <div class="item">
-            <div class="item-name">${item.name}</div>
-            ${item.imei ? `<div class="item-imei" style="font-size: 12px; color: #666; margin: 2px 0;">IMEI: ${item.imei}</div>` : ''}
-            <div class="item-line">
-              <span>${item.quantity} x Bs ${(item.price * saleData.bcv_rate).toFixed(2)}</span>
-              <span>Bs ${(item.price * item.quantity * saleData.bcv_rate).toFixed(2)}</span>
-            </div>
-          </div>
-        `).join('')}
+        ${itemsHtml}
       </div>
       
       <div class="totals">
         <div class="total-line">
           <span>Subtotal:</span>
-          <span>Bs ${(saleData.subtotal_usd * saleData.bcv_rate).toFixed(2)}</span>
+          <span>Bs ${formatBs(saleData.subtotal_usd * saleData.bcv_rate)}</span>
         </div>
-        <!-- IVA eliminado - no se muestra -->
         <div class="total-line total-final">
           <span>TOTAL:</span>
-          <span>Bs ${saleData.total_bs.toFixed(2)}</span>
+          <span>Bs ${formatBs(saleData.total_bs)}</span>
         </div>
       </div>
       
       <div class="footer">
-        <div>${(receiptFooter || '¡Gracias por su compra!').replace(/\n/g, '\n')}</div>
+        <div>${footer}</div>
       </div>
       
       <div class="warranty-text">
@@ -344,41 +358,37 @@ export const printInvoice = (saleData: SaleData, taxRate?: number, receiptFooter
         <div class="warranty-item">- Exclusiones (No cubre): Pantalla, batería, cámara, pin de carga y accesorios.</div>
       </div>
     </body>
-    </html>
-  `;
+    </html>`;
+};
 
-  // Crear un iframe oculto para impresión directa
+export const printInvoiceHtml = (html: string): void => {
+  const safeHtml = sanitizeReceiptHtml(html);
   const printFrame = document.createElement('iframe');
+  printFrame.setAttribute('sandbox', 'allow-same-origin allow-modals');
   printFrame.style.position = 'absolute';
   printFrame.style.left = '-9999px';
   printFrame.style.top = '-9999px';
   printFrame.style.width = '88mm';
   printFrame.style.height = 'auto';
   printFrame.style.border = 'none';
-  
+
   document.body.appendChild(printFrame);
-  
-  // Escribir contenido en el iframe
-  printFrame.contentDocument?.write(printContent);
+
+  printFrame.contentDocument?.write(safeHtml);
   printFrame.contentDocument?.close();
-  
-  // Esperar a que se cargue el contenido y luego imprimir
+
   printFrame.onload = () => {
     setTimeout(() => {
       try {
-        // Intentar imprimir directamente
         printFrame.contentWindow?.print();
-        
-        // Remover el iframe después de un tiempo
         setTimeout(() => {
           document.body.removeChild(printFrame);
         }, 1000);
       } catch (error) {
         console.error('Error al imprimir:', error);
-        // Fallback: abrir ventana de impresión
         const printWindow = window.open('', '_blank', 'width=400,height=800');
         if (printWindow) {
-          printWindow.document.write(printContent);
+          printWindow.document.write(safeHtml);
           printWindow.document.close();
           printWindow.onload = () => {
             setTimeout(() => {
@@ -391,4 +401,13 @@ export const printInvoice = (saleData: SaleData, taxRate?: number, receiptFooter
       }
     }, 250);
   };
+};
+
+export const printInvoice = (
+  saleData: InvoiceSaleData,
+  taxRate?: number,
+  receiptFooter?: string
+) => {
+  console.log('🖨️ printInvoice - Iniciando impresión de factura:', saleData.invoice_number);
+  printInvoiceHtml(buildInvoiceHtml(saleData, taxRate, receiptFooter));
 };

@@ -53,6 +53,8 @@ interface SaleCompletionModalProps {
   onPrintInvoice: () => void;
   onNewSale?: () => void;
   onExitPOS?: () => void; // Nueva prop para salir del POS
+  receiptCopySaveFailed?: boolean;
+  onRetryReceiptCopy?: () => void;
 }
 
 export const SaleCompletionModal: React.FC<SaleCompletionModalProps> = ({
@@ -61,7 +63,9 @@ export const SaleCompletionModal: React.FC<SaleCompletionModalProps> = ({
   saleData,
   onPrintInvoice,
   onNewSale,
-  onExitPOS
+  onExitPOS,
+  receiptCopySaveFailed,
+  onRetryReceiptCopy
 }) => {
   const navigate = useNavigate();
   const { getTaxRate, getReceiptFooter } = useSystemSettings();
@@ -303,6 +307,23 @@ export const SaleCompletionModal: React.FC<SaleCompletionModalProps> = ({
             </div>
           )}
         </div>
+
+        {receiptCopySaveFailed && (
+          <div className="mx-6 mt-4 p-3 rounded-lg border border-amber-400/70 bg-amber-500/15">
+            <p className="text-sm font-semibold text-amber-100">
+              Venta registrada. No se pudo guardar la copia del ticket
+            </p>
+            {onRetryReceiptCopy && (
+              <button
+                type="button"
+                onClick={onRetryReceiptCopy}
+                className="mt-3 flex items-center justify-center space-x-2 glass-input text-white border border-white/20 px-4 py-2 rounded-lg hover:bg-amber-500/20 transition-colors font-medium text-sm"
+              >
+                Reintentar guardar copia
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Resumen Compacto */}
         <div className="p-6 space-y-4">

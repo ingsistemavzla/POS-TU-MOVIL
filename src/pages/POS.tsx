@@ -51,7 +51,16 @@ import CustomerSelector from "@/components/pos/CustomerSelector";
 import { SaleCompletionModal } from "@/components/pos/SaleCompletionModal";
 import { IMEIModal } from "@/components/pos/IMEIModal";
 import { Label } from "@/components/ui/label";
-import { printInvoice } from "@/utils/printInvoice";
+import { buildInvoiceHtml, printInvoiceHtml, type InvoiceSaleData } from "@/utils/printInvoice";
+import {
+  RECEIPT_COPY_SAVE_FAILED,
+  canPersistOriginalPendingReceiptCopy,
+  extractProcessSaleId,
+  extractProcessSaleInvoiceNumber,
+  resolvePendingSaleCashierId,
+  saveSaleReceiptCopy,
+} from "@/utils/saleReceiptCopy";
+import { createSupabaseReceiptCopyStore } from "@/utils/saleReceiptCopyClient";
 import { useSystemSettings } from "@/hooks/useSystemSettings";
 import { useToast } from "@/hooks/use-toast";
 import { useDebounce } from "@/hooks/useDebounce";
@@ -335,6 +344,15 @@ export default function POS() {
   const [productView, setProductView] = useState<'cards' | 'list'>('cards');
   const [showSaleModal, setShowSaleModal] = useState(false);
   const [completedSaleData, setCompletedSaleData] = useState<any>(null);
+  const [receiptCopyHtml, setReceiptCopyHtml] = useState<string | null>(null);
+  const [receiptCopySaveFailed, setReceiptCopySaveFailed] = useState(false);
+  const receiptCopyStoreRef = useRef(createSupabaseReceiptCopyStore());
+  const [failedReceiptCopies, setFailedReceiptCopies] = useState<Array<{
+    saleId: string;
+    html: string;
+    companyId: string;
+    storeId: string;
+  }>>([]);
   const [isProcessingSale, setIsProcessingSale] = useState(false);
   const [showPreValidationModal, setShowPreValidationModal] = useState(false);
   const [isSaleConfirmedAndCompleted, setIsSaleConfirmedAndCompleted] = useState(false);
@@ -1322,6 +1340,171 @@ export default function POS() {
   // ✅ NUEVA ESTRATEGIA: El backend genera el número de factura atómicamente
   // usando una SEQUENCE de PostgreSQL. El frontend solo recibe y muestra el número.
 
+  const persistGeneratedReceiptCopy = useCallback(async (copy: {
+    saleId: string;
+    html: string;
+    companyId: string;
+    storeId: string;
+  }) => {
+    const result = await saveSaleReceiptCopy(receiptCopyStoreRef.current, {
+      sale_id: copy.saleId,
+      company_id: copy.companyId,
+      store_id: copy.storeId,
+      html: copy.html,
+    });
+
+    if (result.ok) {
+      setFailedReceiptCopies((prev) => prev.filter((item) => item.saleId !== copy.saleId));
+      setReceiptCopySaveFailed(false);
+      return true;
+    }
+
+    setReceiptCopySaveFailed(true);
+    setFailedReceiptCopies((prev) => {
+      if (prev.some((item) => item.saleId === copy.saleId)) return prev;
+      return [...prev, copy];
+    });
+    toast({
+      title: RECEIPT_COPY_SAVE_FAILED,
+      description: RECEIPT_COPY_SAVE_FAILED,
+      variant: "destructive",
+    });
+    return false;
+  }, [toast]);
+
+  const retrySaveReceiptCopies = useCallback(async () => {
+    const pending = [...failedReceiptCopies];
+    for (const copy of pending) {
+      await persistGeneratedReceiptCopy(copy);
+    }
+  }, [failedReceiptCopies, persistGeneratedReceiptCopy]);
+
+  const persistPendingSaleReceiptCopy = useCallback(async (
+    pendingSale: PendingSaleRecord,
+    rpcData: unknown
+  ) => {
+    const saleId = extractProcessSaleId(rpcData);
+    const companyId = String(
+      pendingSale.company_id ?? pendingSale.saleParams?.p_company_id ?? userProfile?.company_id ?? ''
+    ).trim();
+    const storeId = String(
+      pendingSale.store_id ?? pendingSale.saleParams?.p_store_id ?? resolvedStoreId ?? ''
+    ).trim();
+    if (!saleId || !companyId || !storeId) return;
+
+    const originalCashierId = resolvePendingSaleCashierId(pendingSale);
+    if (!canPersistOriginalPendingReceiptCopy(originalCashierId, userProfile?.id)) {
+      return;
+    }
+
+    let originalCashierName = String(userProfile?.name ?? '').trim();
+    if (!originalCashierName) {
+      const { data: cashierRow } = await supabase
+        .from('users')
+        .select('name')
+        .eq('id', originalCashierId)
+        .maybeSingle();
+      originalCashierName = String((cashierRow as { name?: string | null } | null)?.name ?? '').trim();
+    }
+    if (!originalCashierName) return;
+
+    const cartSnapshot = Array.isArray(pendingSale.cartSnapshot)
+      ? (pendingSale.cartSnapshot as CartItem[])
+      : [];
+    if (!cartSnapshot.length) return;
+
+    let storeInfo: NonNullable<InvoiceSaleData['store_info']> | Record<string, never> = {};
+    if (selectedStore && selectedStore.id === storeId) {
+      storeInfo = {
+        name: selectedStore.name,
+        business_name: selectedStore.business_name,
+        tax_id: selectedStore.tax_id,
+        fiscal_address: selectedStore.fiscal_address,
+        phone_fiscal: selectedStore.phone_fiscal,
+        email_fiscal: selectedStore.email_fiscal,
+      };
+    } else {
+      const { data: storeData } = await supabase
+        .from('stores')
+        .select('id, name, business_name, tax_id, fiscal_address, phone_fiscal, email_fiscal')
+        .eq('id', storeId)
+        .maybeSingle();
+      if (storeData) {
+        storeInfo = {
+          name: (storeData as { name?: string }).name || '',
+          business_name: (storeData as { business_name?: string | null }).business_name ?? null,
+          tax_id: (storeData as { tax_id?: string | null }).tax_id ?? null,
+          fiscal_address: (storeData as { fiscal_address?: string | null }).fiscal_address ?? null,
+          phone_fiscal: (storeData as { phone_fiscal?: string | null }).phone_fiscal ?? null,
+          email_fiscal: (storeData as { email_fiscal?: string | null }).email_fiscal ?? null,
+        };
+      }
+    }
+
+    const customer = pendingSale.customer as { name?: string; id_number?: string } | null;
+    const bcvRate = Number(pendingSale.saleParams?.p_bcv_rate) || finalBcvRate;
+    const invoiceItems = cartSnapshot.flatMap((item) => {
+      if (item.category === 'phones' && item.imeis && item.imeis.length > 0) {
+        return item.imeis.map((imei) => ({
+          id: item.id,
+          name: item.name,
+          price: item.price,
+          quantity: 1,
+          imei,
+        }));
+      }
+      return [{
+        id: item.id,
+        name: item.name,
+        price: item.price,
+        quantity: item.quantity,
+        imei: item.imei,
+      }];
+    });
+    const totalUsd = Number(pendingSale.total_usd) || invoiceItems.reduce(
+      (sum, item) => sum + item.price * item.quantity,
+      0
+    );
+    const html = buildInvoiceHtml(
+      {
+        invoice_number: extractProcessSaleInvoiceNumber(rpcData) || saleId.slice(0, 8),
+        customer: customer?.name || String(pendingSale.saleParams?.p_customer_name || 'Cliente General'),
+        customer_id: customer?.id_number || (pendingSale.saleParams?.p_customer_id_number as string | null) || null,
+        items: invoiceItems,
+        subtotal_usd: totalUsd,
+        tax_amount_usd: 0,
+        total_usd: totalUsd,
+        total_bs: Number(pendingSale.saleParams?.p_total_bs) || totalUsd * bcvRate,
+        bcv_rate: bcvRate,
+        payment_method: String(pendingSale.saleParams?.p_payment_method || ''),
+        sale_date: pendingSale.createdAt || new Date().toISOString(),
+        store_info: storeInfo.name
+          ? storeInfo
+          : undefined,
+        cashier_name: originalCashierName,
+      },
+      getTaxRate(),
+      getReceiptFooter()
+    );
+
+    await persistGeneratedReceiptCopy({
+      saleId,
+      html,
+      companyId,
+      storeId,
+    });
+  }, [
+    finalBcvRate,
+    getReceiptFooter,
+    getTaxRate,
+    persistGeneratedReceiptCopy,
+    resolvedStoreId,
+    selectedStore,
+    userProfile?.company_id,
+    userProfile?.id,
+    userProfile?.name,
+  ]);
+
   const syncPendingSales = useCallback(async () => {
     if (typeof window === 'undefined') return;
     if (!navigator.onLine) return;
@@ -1337,7 +1520,11 @@ export default function POS() {
     syncingOfflineSalesRef.current = true;
     const { queue, syncedIds, hadFailure } = await syncPendingSalesQueue({
       rpc: async (saleParams) => {
+        const pendingSale = queueAtStart.find((sale) => sale.saleParams === saleParams);
         const { data, error } = await supabase.rpc('process_sale', saleParams as never);
+        if (!error && data && pendingSale) {
+          void persistPendingSaleReceiptCopy(pendingSale, data);
+        }
         return { data, error };
       },
       onSaleSynced: () => {
@@ -1388,7 +1575,7 @@ export default function POS() {
       setPendingSaleNotice(null);
       setPendingSyncFailed(false);
     }
-  }, [resolvedStoreId, userProfile?.company_id, userProfile?.id]);
+  }, [persistPendingSaleReceiptCopy, resolvedStoreId, userProfile?.company_id, userProfile?.id]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -2247,9 +2434,20 @@ export default function POS() {
         financing_type: isKreceEnabled ? 'krece' : (isCasheaEnabled ? 'cashea' : null)
       };
 
+      const receiptHtml = buildInvoiceHtml(saleData, getTaxRate(), getReceiptFooter());
+      setReceiptCopyHtml(receiptHtml);
+      setReceiptCopySaveFailed(false);
+
       // Mostrar modal de completado
       setCompletedSaleData(saleData);
       setShowSaleModal(true);
+
+      void persistGeneratedReceiptCopy({
+        saleId: String(saleId),
+        html: receiptHtml,
+        companyId: String(userProfile.company_id),
+        storeId: String(resolvedStoreId || storeId || ''),
+      });
       
       // Finalizar procesamiento
       setIsProcessingSale(false);
@@ -2342,12 +2540,14 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
   // Estable: evita que re-renders del POS cancelen el auto-print del modal de cierre.
   const handlePrintCompletedSaleInvoice = useCallback(() => {
     console.log('📄 POS - onPrintInvoice llamado, completedSaleData:', completedSaleData?.invoice_number);
-    if (completedSaleData) {
-      printInvoice(completedSaleData, getTaxRate(), getReceiptFooter());
+    if (receiptCopyHtml) {
+      printInvoiceHtml(receiptCopyHtml);
+    } else if (completedSaleData) {
+      printInvoiceHtml(buildInvoiceHtml(completedSaleData, getTaxRate(), getReceiptFooter()));
     } else {
       console.warn('⚠️ POS - completedSaleData es null, no se puede imprimir');
     }
-  }, [completedSaleData, getTaxRate, getReceiptFooter]);
+  }, [completedSaleData, getReceiptFooter, getTaxRate, receiptCopyHtml]);
 
   // Validar que cajeros tengan tienda asignada
   if (userProfile?.role === 'cashier' && !userProfile?.assigned_store_id) {
@@ -2459,6 +2659,25 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
           </div>
         )}
       </div>
+
+      {failedReceiptCopies.length > 0 && (
+        <div className="flex-shrink-0 mx-4 mt-3 p-3 rounded-lg border border-red-400/70 bg-red-500/15">
+          <p className="text-sm font-semibold text-red-100">
+            {RECEIPT_COPY_SAVE_FAILED}
+          </p>
+          <div className="mt-3">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                void retrySaveReceiptCopies();
+              }}
+            >
+              Reintentar guardar copia
+            </Button>
+          </div>
+        </div>
+      )}
 
       {(pendingSaleNotice || visiblePendingSales.length > 0) && (
         <div className="flex-shrink-0 mx-4 mt-3 p-3 rounded-lg border border-amber-400/70 bg-amber-500/15">
@@ -4584,6 +4803,10 @@ A financiar: $${saleData.krece_financed_amount.toFixed(2)}
         }}
         saleData={completedSaleData}
         onPrintInvoice={handlePrintCompletedSaleInvoice}
+        receiptCopySaveFailed={receiptCopySaveFailed}
+        onRetryReceiptCopy={() => {
+          void retrySaveReceiptCopies();
+        }}
         onNewSale={() => {
           // Resetear todo el estado para una nueva venta
           setIsSaleConfirmedAndCompleted(false);
